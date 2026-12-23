@@ -1,16 +1,12 @@
 # Encryption in SKV
 
-SKV provides optional encryption for both keys and values using two encryption libraries:
-- **AES** (via EasyAES): AES encryption with automatic key sizing (recommended for production)
-- **SimpleCipher**: Custom lightweight cipher (suitable for obfuscation, not high-security)
+SKV can encrypt both keys and values with a password:
 
-## Features
+- **AES**: AES-256-GCM. Use this one to protect data.
+- **SimpleCipher**: only obfuscation. It is not secure, whatever the password.
 
-✅ **Transparent Encryption**: Keys and values are encrypted separately  
-✅ **No Format Changes**: No encryption flags in file format  
-✅ **Works with Compression**: Encryption happens BEFORE compression  
-✅ **Base64 Encoding**: Encrypted data uses Base64 encoding  
-✅ **Simple API**: Just add password and encryption type to options  
+The password is checked when the database is opened: with a wrong one, `Open` returns
+`ErrWrongPassword`; without encryption options, `ErrEncrypted`.
 
 ## Quick Start
 
@@ -59,11 +55,11 @@ db, err := skv.OpenWithOptions("mydb.skv", opts)
 No encryption is applied. Data is stored in plaintext.
 
 ### EncryptionAES (Recommended)
-- Uses **AES encryption** in CFB mode
-- Automatic key sizing (128/192/256 bits)
-- Random initialization vector (IV)
-- Base64 encoding
-- **Best for**: Production applications requiring real security
+- **AES-256-GCM** with a random nonce for each key and value
+- The key is derived from the password with PBKDF2-HMAC-SHA256 (600,000 iterations) and a random salt
+- Modified data is detected, as well as values moved to another key
+- File sizes, the number of records and the approximate size of each one are not hidden, nor is
+  the replacement of the whole file, or of a record by an older version of the same record
 
 ### EncryptionSimpleCipher
 - Custom XOR-based cipher with FNV-1a hash
@@ -85,21 +81,36 @@ encryptedValue := encrypt(value, password)
 // Store: [encryptedKey, encryptedValue]
 ```
 
-### Encryption Size Overhead
+### Size Overhead
 
-Due to Base64 encoding and encryption:
-- **AES**: ~33% size increase (Base64) + IV overhead
-- **SimpleCipher**: ~33% size increase (Base64) + IV overhead
+- **AES**: 28 bytes for each key and 28 for each value
+- **SimpleCipher**: ~33% (Base64) + 4 bytes
 
-### Encrypted Key Size Limit
+### Key Size Limit
 
-The maximum key size is **255 bytes** (after encryption). Since encryption expands data:
-- Original keys should be kept reasonably small (< 150 bytes recommended)
-- The library will return an error if encrypted key exceeds 255 bytes
+A key can have up to 255 bytes once encrypted: 227 bytes with AES.
+
+## Databases from v0.8 and earlier
+
+They still work with the same options, but keep their original encryption until they are
+copied. It is weak: the password was used directly as the key, changes are not detected, and
+neither is a wrong password. **Move them to the current encryption**:
+
+```go
+old, err := skv.OpenWithOptions("old.skv", &skv.Options{
+    Encryption: skv.EncryptionAES, EncryptionPassword: "old-password"})
+// ...
+err = old.CopyTo("new.skv", &skv.Options{
+    Encryption: skv.EncryptionAES, EncryptionPassword: "new-password"})
+```
+
+or `skv -e aes -p old-password copy old.skv new.skv --to-encryption aes --to-password new-password`.
+Check the new file before deleting the old one. The same method changes the password of any
+database, encrypts a plain one, or decrypts it.
 
 ## Security Considerations
 
-### AES via EasyAES (Recommended for Production)
+### AES (Recommended for Production)
 
 ✅ **Use for**:
 - Sensitive personal data
@@ -211,17 +222,8 @@ When you backup an encrypted database:
 - ✅ **Nobody can read the backup without the password**
 - ✅ The backup file is secure even if stolen
 
-Example of encrypted backup content:
-```json
-[
-  {
-    "key": "OQ_DJIsZ2TXU2tUcNb-NANk6ATE=",
-    "value": "notqYE46bmB9po-cSPShhFR0VcvEqO9_LxvQCu8I4vbazkt8DccX",
-    "is_binary": false
-  }
-]
-```
-☝️ This is encrypted data - completely unreadable without the password!
+The first record also contains the encryption parameters (`encryption`), which are needed to
+restore it and are not secret.
 
 ### Creating Encrypted Backups
 
@@ -277,19 +279,8 @@ fmt.Println(string(apiKey))  // sk_live_abc123...
 If you try to restore with the wrong password:
 
 ```go
-// Wrong password!
-wrongOpts := &skv.Options{
-    Encryption:         skv.EncryptionAES,
-    EncryptionPassword: "WRONG-PASSWORD",
-}
-db, _ := skv.OpenWithOptions("db.skv", wrongOpts)
-
-// Restore will succeed, but data will be corrupted
-db.Restore("backup.json")
-
-// Trying to read will fail or return garbage
-value, err := db.Get([]byte("api_key"))
-// Either error or unreadable bytes
+err := db.Restore("backup.json")
+// errors.Is(err, skv.ErrWrongPassword), and nothing is restored
 ```
 
 ### Best Practices
@@ -304,7 +295,7 @@ value, err := db.Get([]byte("api_key"))
 
 ### Wrong Password
 
-If you open a database with the wrong password, you'll get decryption errors:
+The password is checked when opening the database:
 
 ```go
 // Wrong password
@@ -314,11 +305,7 @@ wrongOpts := &skv.Options{
 }
 
 db, err := skv.OpenWithOptions("encrypted.skv", wrongOpts)
-// Database opens successfully (no way to verify password at open time)
-
-// But operations will fail:
-value, err := db.Get([]byte("key"))
-// err will contain decryption error
+// errors.Is(err, skv.ErrWrongPassword)
 ```
 
 ### No Password Provided
@@ -330,29 +317,28 @@ opts := &skv.Options{
 }
 
 db, err := skv.OpenWithOptions("db.skv", opts)
-// Returns error: "password required for EasyAES encryption"
+// Returns error: "password required for aes encryption"
 ```
 
 ## File Format
 
-**Important**: The SKV file format does NOT include encryption indicators or flags.
+Encrypted files have an encryption record after the header, stored twice in case one gets
+damaged. It is a normal record with an empty key, whose data is:
 
-This means:
-- ✅ Encrypted data looks like regular data
-- ✅ No metadata about encryption in the file
-- ✅ You must remember which database is encrypted and with which password
-- ⚠️ Opening with wrong password won't fail until you try to read/write
+| Field | Size |
+|-------|------|
+| Version (1) | 1 byte |
+| Cipher (1 = AES-256-GCM, 2 = SimpleCipher) | 1 byte |
+| PBKDF2 iterations, little endian | 4 bytes |
+| Salt | 16 bytes |
+| Password check | 32 bytes |
+
+**If both copies are lost the data cannot be decrypted**, so keep backups.
 
 ## Performance
 
-Encryption adds minimal overhead:
-- **AES**: ~5-10% performance impact
-- **SimpleCipher**: ~2-5% performance impact
-
-Combined with compression:
-- Encryption is applied BEFORE compression
-- Compressed encrypted data is typically larger than compressed plaintext
-- Overall: encryption first, then compression is the recommended order
+Opening takes about 0.1 s because of the key derivation. Compression is applied after
+encryption, so **it has no effect with AES**.
 
 ## Testing
 
@@ -362,24 +348,8 @@ Run encryption tests:
 go test -v -run TestEncryption
 ```
 
-## Dependencies
-
-```go
-require (
-    github.com/jncss/easyaes v0.0.0-20251208190620-9743bf4abb45
-    github.com/jncss/simplecipher v1.0.0
-)
-```
-
-Install with:
-```bash
-go get github.com/jncss/easyaes
-go get github.com/jncss/simplecipher
-```
-
 ## See Also
 
-- [EasyAES Documentation](https://github.com/jncss/easyaes)
 - [SimpleCipher Documentation](https://github.com/jncss/simplecipher)
 - [Example: 12-encryption](../examples/12-encryption/)
 - [Compression Documentation](./COMPRESSION.md)
@@ -387,7 +357,7 @@ go get github.com/jncss/simplecipher
 ## FAQ
 
 **Q: Can I change the encryption password later?**  
-A: No. You need to create a new database with the new password and copy the data.
+A: Copy the database with `CopyTo` or `skv copy`, and delete the old one.
 
 **Q: Can I mix encrypted and non-encrypted data?**  
 A: No. All data in a database is either encrypted or not, based on the Options used to open it.
@@ -396,16 +366,16 @@ A: No. All data in a database is either encrypted or not, based on the Options u
 A: The data is unrecoverable. Always backup your passwords securely.
 
 **Q: Can I switch between AES and SimpleCipher?**  
-A: No. Once a database is created with one encryption type, you must continue using the same type.
+A: Only by copying it with `CopyTo` or `skv copy`.
 
 **Q: Does encryption work with transactions?**  
 A: Yes. Encryption is transparent to all SKV operations including transactions.
 
 **Q: Does encryption work with indexes?**  
-A: Yes. Keys in indexes are also encrypted.
+A: Yes, but indexes are kept in memory unencrypted, and **`SaveIndex` writes them to disk in plain text**.
 
 **Q: Does encryption work with WAL?**  
 A: Yes. Since v0.8.1 the WAL only contains file positions. Earlier versions wrote keys and values to the WAL **in plain text**, and left them there after a transaction. Opening and closing the database with v0.8.1 removes them.
 
 **Q: Is there a performance difference between encryption types?**  
-A: SimpleCipher is slightly faster but less secure. Use AES (EncryptionAES) for production.
+A: It is not significant. Use AES.

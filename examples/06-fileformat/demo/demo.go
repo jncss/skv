@@ -10,7 +10,7 @@ import (
 )
 
 func main() {
-	fmt.Println("=== SKV File Format Inspector ===\n")
+	fmt.Print("=== SKV File Format Inspector ===\n\n")
 
 	os.MkdirAll("data", 0755)
 
@@ -22,7 +22,7 @@ func main() {
 	}
 
 	// Add sample data with different sizes
-	fmt.Println("Creating sample data with different sizes:\n")
+	fmt.Print("Creating sample data with different sizes:\n\n")
 
 	// Small data (1-byte size field)
 	db.PutString("small", "Hi")
@@ -56,7 +56,7 @@ func main() {
 	db.Close()
 
 	// --- Inspect the file format ---
-	fmt.Println("\n=== File Format Inspection ===\n")
+	fmt.Print("\n=== File Format Inspection ===\n\n")
 
 	file, err := os.Open(dbFile)
 	if err != nil {
@@ -78,7 +78,7 @@ func main() {
 	fmt.Printf("   Version: %d.%d.%d\n", major, minor, patch)
 
 	// Read records
-	fmt.Println("\n2. RECORDS:\n")
+	fmt.Print("\n2. RECORDS:\n\n")
 
 	recordNum := 0
 	for {
@@ -180,7 +180,7 @@ func main() {
 	}
 
 	// --- Format explanation ---
-	fmt.Println("=== Format Explanation ===\n")
+	fmt.Print("=== Format Explanation ===\n\n")
 
 	fmt.Println("Record Structure:")
 	fmt.Println("  ┌─────────────────────────────────────┐")

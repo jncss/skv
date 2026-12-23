@@ -129,30 +129,8 @@ db.Delete([]byte("key"))
 
 The WAL file is created as `mydata.skv.wal`.
 
-### Manual Control (Advanced)
-
-You can access the WAL directly if needed:
-
-```go
-// Disable WAL temporarily (e.g., for bulk imports)
-db.wal.Disable()
-
-// ... bulk operations ...
-
-// Re-enable WAL
-db.wal.Enable()
-
-// Check if WAL is enabled
-if db.wal.IsEnabled() {
-    fmt.Println("WAL is active")
-}
-
-// Get WAL file size
-size, _ := db.wal.Size()
-fmt.Printf("WAL size: %d bytes\n", size)
-```
-
-**⚠️ Warning**: Disabling WAL removes crash-recovery protection. Only disable for bulk operations where you can re-run the entire batch if needed.
+The WAL file also acts as the lock of the database: `Open` returns `ErrLocked` if it is
+already open. Do not delete it while the database is open, or after a crash.
 
 ## Recovery Process
 
@@ -210,34 +188,12 @@ This provides **best-effort recovery** up to the last valid operation.
 
 ### Optimization Strategies
 
-#### 1. Batch Operations (Future)
+#### 1. Use PutBatch for Bulk Imports
 
-For multiple operations, batching can reduce overhead:
+`PutBatch` and transactions sync to disk once for all their records, so they are much faster
+than individual writes. Each call is atomic.
 
-```go
-// Future feature (not yet implemented)
-db.BeginBatch()
-db.Put([]byte("key1"), []byte("value1"))
-db.Put([]byte("key2"), []byte("value2"))
-db.Put([]byte("key3"), []byte("value3"))
-db.CommitBatch() // Single WAL commit for all operations
-```
-
-#### 2. Disable for Bulk Imports
-
-For large imports where re-running is acceptable:
-
-```go
-db.wal.Disable()
-
-for _, record := range millionsOfRecords {
-    db.Put(record.Key, record.Value)
-}
-
-db.wal.Enable()
-```
-
-#### 3. Use Update Instead of Put+Delete
+#### 2. Use Update Instead of Put+Delete
 
 `Update()` uses a single WAL transaction instead of two:
 
@@ -249,15 +205,6 @@ db.Put([]byte("key"), []byte("new value"))
 // More efficient (1 WAL transaction)
 db.Update([]byte("key"), []byte("new value"))
 ```
-
-### Typical Performance
-
-Benchmark results with 100-byte values on modern SSD:
-- **With WAL**: ~200 ops/sec for writes (Put/Delete)
-- **Without WAL**: ~700-750 ops/sec for writes (3.7x faster)
-- **Reads**: ~732,000 ops/sec (unaffected by WAL)
-
-WAL overhead is **~73%** on writes due to 3 fsync operations per write (WAL write, WAL commit, WAL truncate). However, it provides crucial durability guarantees. For bulk imports where you can re-run the operation if it fails, temporarily disable WAL to achieve 3-7x faster writes.
 
 ## Advanced Topics
 
@@ -303,20 +250,6 @@ if err != nil {
 If WAL recovery fails, the main database file remains unchanged.
 
 ### Maintenance
-
-#### Checking WAL Size
-
-```go
-size, err := db.wal.Size()
-if err != nil {
-    log.Printf("Error getting WAL size: %v", err)
-}
-
-// WAL should typically be just the header (6 bytes) when idle
-if size > 6 {
-    log.Printf("Warning: WAL has uncommitted data (%d bytes)", size-6)
-}
-```
 
 #### Manual Cleanup
 

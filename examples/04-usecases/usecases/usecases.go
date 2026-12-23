@@ -11,7 +11,7 @@ import (
 
 // Example 1: User Session Storage
 func sessionStorageExample() {
-	fmt.Println("=== Use Case 1: User Session Storage ===\n")
+	fmt.Print("=== Use Case 1: User Session Storage ===\n\n")
 
 	os.MkdirAll("data", 0755)
 
@@ -64,7 +64,7 @@ func sessionStorageExample() {
 
 // Example 2: Application Configuration
 func configurationExample() {
-	fmt.Println("=== Use Case 2: Application Configuration ===\n")
+	fmt.Print("=== Use Case 2: Application Configuration ===\n\n")
 
 	db, err := skv.Open("data/config")
 	if err != nil {
@@ -113,7 +113,7 @@ func configurationExample() {
 
 // Example 3: Simple Cache
 func cacheExample() {
-	fmt.Println("=== Use Case 3: Simple Cache ===\n")
+	fmt.Print("=== Use Case 3: Simple Cache ===\n\n")
 
 	db, err := skv.Open("data/cache")
 	if err != nil {
@@ -164,7 +164,7 @@ func cacheExample() {
 
 // Example 4: Job Queue / Task Storage
 func jobQueueExample() {
-	fmt.Println("=== Use Case 4: Job Queue / Task Storage ===\n")
+	fmt.Print("=== Use Case 4: Job Queue / Task Storage ===\n\n")
 
 	db, err := skv.Open("data/jobs")
 	if err != nil {
@@ -222,7 +222,7 @@ func jobQueueExample() {
 
 // Example 5: Feature Flags
 func featureFlagsExample() {
-	fmt.Println("=== Use Case 5: Feature Flags ===\n")
+	fmt.Print("=== Use Case 5: Feature Flags ===\n\n")
 
 	db, err := skv.Open("data/features")
 	if err != nil {
@@ -288,7 +288,7 @@ func featureFlagsExample() {
 
 // Example 6: User Preferences
 func userPreferencesExample() {
-	fmt.Println("=== Use Case 6: User Preferences ===\n")
+	fmt.Print("=== Use Case 6: User Preferences ===\n\n")
 
 	db, err := skv.Open("data/preferences")
 	if err != nil {

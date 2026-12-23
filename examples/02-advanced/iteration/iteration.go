@@ -17,7 +17,7 @@ func main() {
 	}
 	defer db.Close()
 
-	fmt.Println("=== Iteration with ForEach ===\n")
+	fmt.Print("=== Iteration with ForEach ===\n\n")
 
 	// Setup: Add some sample data
 	fmt.Println("Setting up sample data...")

@@ -64,6 +64,8 @@ func main() {
 		handleCompact()
 	case "audit":
 		handleAudit()
+	case "copy":
+		handleCopy()
 	case "recover":
 		handleRecover()
 	case "help":
@@ -118,6 +120,7 @@ func printUsage() {
 	fmt.Println("    verify <db>                      Check integrity & stats")
 	fmt.Println("    compact <db>                     Remove deleted records")
 	fmt.Println("    audit <db>                       Find keys affected by bugs of v0.8.0 and earlier")
+	fmt.Println("    copy <db> <new-db> [options]     Copy to a new database, e.g. to change the password")
 	fmt.Println("    recover <corrupted> <recovered>  Recover valid records from corrupted file")
 	fmt.Println()
 	fmt.Println("  Help:")
@@ -260,6 +263,14 @@ func printHelp() {
 	fmt.Println("               keys with more than one active value. Does not modify the file.")
 	fmt.Println("  Note: Run it before writing to the file with v0.8.1 or later, and with")
 	fmt.Println("        the database closed.")
+	fmt.Println()
+	fmt.Println("COPY - Copy all the records to a new database")
+	fmt.Println("  Usage: skv [-e <type> -p <password>] copy <database> <new-database>")
+	fmt.Println("             [--to-encryption <type> --to-password <password>]")
+	fmt.Println("  Note: Use it to encrypt a database, to change its password, or to move a")
+	fmt.Println("        database encrypted by v0.8 or earlier to the current encryption.")
+	fmt.Println("        Without --to-encryption the new database is NOT encrypted.")
+	fmt.Println("  Example: skv -e aes -p old copy a.skv b.skv --to-encryption aes --to-password new")
 	fmt.Println()
 	fmt.Println("RECOVER - Recover valid records from corrupted database")
 	fmt.Println("  Usage: skv recover <corrupted-file> <recovered-file>")

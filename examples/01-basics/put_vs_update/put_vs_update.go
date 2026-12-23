@@ -19,11 +19,11 @@ func main() {
 	}
 	defer db.Close()
 
-	fmt.Println("=== Understanding Put vs Update ===\n")
+	fmt.Print("=== Understanding Put vs Update ===\n\n")
 
 	// --- PUT: Only for NEW keys ---
 	fmt.Println("1. PUT - Creating new keys:")
-	fmt.Println("   Put() only works when the key does NOT exist yet\n")
+	fmt.Print("   Put() only works when the key does NOT exist yet\n\n")
 
 	err = db.PutString("product", "laptop")
 	if err != nil {
@@ -42,7 +42,7 @@ func main() {
 
 	// --- UPDATE: Only for EXISTING keys ---
 	fmt.Println("\n2. UPDATE - Modifying existing keys:")
-	fmt.Println("   Update() only works when the key EXISTS\n")
+	fmt.Print("   Update() only works when the key EXISTS\n\n")
 
 	err = db.UpdateString("product", "desktop")
 	if err != nil {
@@ -60,7 +60,7 @@ func main() {
 	}
 
 	// --- BEST PRACTICES ---
-	fmt.Println("\n3. BEST PRACTICES:\n")
+	fmt.Print("\n3. BEST PRACTICES:\n\n")
 
 	// Pattern 1: Check before deciding
 	fmt.Println("Pattern 1 - Check if key exists first:")
@@ -87,7 +87,7 @@ func main() {
 	}
 
 	// --- CLEAR and START FRESH ---
-	fmt.Println("\n4. CLEARING database:\n")
+	fmt.Print("\n4. CLEARING database:\n\n")
 
 	beforeCount := db.Count()
 	fmt.Printf("Keys before Clear: %d\n", beforeCount)

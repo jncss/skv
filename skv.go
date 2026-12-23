@@ -25,8 +25,8 @@ const (
 	HeaderMagic  = "SKV" // Magic bytes to identify SKV files
 	HeaderSize   = 6     // Total header size: 3 bytes magic + 3 bytes version
 	VersionMajor = 0     // Major version number
-	VersionMinor = 8     // Minor version number
-	VersionPatch = 1     // Patch version number
+	VersionMinor = 9     // Minor version number
+	VersionPatch = 0     // Patch version number
 )
 
 // Record type based on the size of the data field
@@ -348,16 +348,20 @@ type SKV struct {
 	filePath        string
 	cache           map[string]int64   // Cache: key -> file position
 	stale           map[string][]int64 // Superseded records that are still active in the file
-	stepHook        func(string)       // Used by the tests to simulate crashes
-	failed          error              // Set when the file can only be fixed by reopening it
-	freeSpace       []FreeSpace        // List of free spaces (deleted records)
-	indexes         map[string]*Index  // Secondary indexes
-	wal             *WAL               // Write-ahead log for durability
-	compressionType CompressionType    // Compression algorithm to use for new records
-	encryptor       encryptor          // Encryptor for encrypting keys and values
-	logger          Logger             // Logger for structured logging
-	txCounter       uint64             // Transaction counter for generating unique transaction IDs
-	mu              sync.RWMutex       // Mutex for thread-safe operations
+	encryption      []byte             // Content of the encryption record, nil if the file has none
+	encryptionType  EncryptionType
+	password        string            // Needed to restore backups of other databases
+	readOnly        bool              // The file cannot be modified (AuditFile)
+	stepHook        func(string)      // Used by the tests to simulate crashes
+	failed          error             // Set when the file can only be fixed by reopening it
+	freeSpace       []FreeSpace       // List of free spaces (deleted records)
+	indexes         map[string]*Index // Secondary indexes
+	wal             *WAL              // Write-ahead log for durability
+	compressionType CompressionType   // Compression algorithm to use for new records
+	encryptor       encryptor         // Encryptor for encrypting keys and values
+	logger          Logger            // Logger for structured logging
+	txCounter       uint64            // Transaction counter for generating unique transaction IDs
+	mu              sync.RWMutex      // Mutex for thread-safe operations
 }
 
 // Options configures the behavior of an SKV database
@@ -418,26 +422,25 @@ func OpenWithOptions(name string, opts *Options) (*SKV, error) {
 	}
 	name = withExtension(name)
 
-	// Open or create the file with read/write permissions
-	file, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0644)
-	if err != nil {
+	// The directory must exist: OpenWAL would create it
+	if _, err := os.Stat(filepath.Dir(name)); err != nil {
 		return nil, fmt.Errorf("error opening file %s: %w", name, err)
 	}
 
-	// Open WAL file (same name with .wal extension)
+	// Open WAL file (same name with .wal extension), which locks the database.
+	// The data file must not be opened before: it could be replaced by Compact in
+	// another process, and in Windows having it open would make Compact fail
 	walPath := name + ".wal"
 	wal, err := OpenWAL(walPath, opts.Logger)
 	if err != nil {
-		file.Close()
 		return nil, fmt.Errorf("error opening WAL: %w", err)
 	}
 
-	// Create encryptor
-	enc, err := createEncryptor(opts.Encryption, opts.EncryptionPassword)
+	// Open or create the file with read/write permissions
+	file, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
-		file.Close()
 		wal.Close()
-		return nil, fmt.Errorf("error creating encryptor: %w", err)
+		return nil, fmt.Errorf("error opening file %s: %w", name, err)
 	}
 
 	skv := &SKV{
@@ -448,7 +451,6 @@ func OpenWithOptions(name string, opts *Options) (*SKV, error) {
 		indexes:         make(map[string]*Index),
 		wal:             wal,
 		compressionType: opts.Compression,
-		encryptor:       enc,
 		logger:          opts.Logger,
 	}
 
@@ -467,6 +469,11 @@ func OpenWithOptions(name string, opts *Options) (*SKV, error) {
 			wal.Close()
 			return nil, fmt.Errorf("error writing header: %w", err)
 		}
+		if err := skv.setupEncryption(opts); err != nil {
+			file.Close()
+			wal.Close()
+			return nil, fmt.Errorf("error setting up encryption: %w", err)
+		}
 		// A leftover WAL belongs to a file that no longer exists
 		if err := wal.Truncate(); err != nil {
 			file.Close()
@@ -481,6 +488,12 @@ func OpenWithOptions(name string, opts *Options) (*SKV, error) {
 			return nil, fmt.Errorf("error verifying header: %w", err)
 		}
 
+		if err := skv.setupEncryption(opts); err != nil {
+			file.Close()
+			wal.Close()
+			return nil, fmt.Errorf("error setting up encryption: %w", err)
+		}
+
 		// Build cache by scanning the file, recovering interrupted operations
 		if err := skv.load(); err != nil {
 			file.Close()
@@ -492,15 +505,10 @@ func OpenWithOptions(name string, opts *Options) (*SKV, error) {
 	return skv, nil
 }
 
-// writeHeader writes the SKV file header (magic bytes + version)
+// writeHeader writes the SKV file header (magic bytes + version) and the
+// encryption records, if any
 func (s *SKV) writeHeader() error {
-	header := make([]byte, HeaderSize)
-	// Write magic bytes "SKV"
-	copy(header[0:3], HeaderMagic)
-	// Write version (3 bytes: major, minor, patch)
-	header[3] = byte(VersionMajor)
-	header[4] = byte(VersionMinor)
-	header[5] = byte(VersionPatch)
+	header := fileHeader(s.encryption)
 
 	// Write header at the beginning of the file
 	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
@@ -531,6 +539,11 @@ func (s *SKV) verifyHeader() error {
 	// Verify magic bytes
 	if string(header[0:3]) != HeaderMagic {
 		return fmt.Errorf("invalid SKV file: expected magic bytes %q, got %q", HeaderMagic, string(header[0:3]))
+	}
+
+	// Do not touch files that may have features unknown to this version
+	if major, minor := int(header[3]), int(header[4]); major > VersionMajor || (major == VersionMajor && minor > VersionMinor) {
+		return fmt.Errorf("file was created by SKV v%d.%d.%d, which is newer than this version", major, minor, header[5])
 	}
 
 	// Header is valid - file position is now after header, ready to read records
@@ -640,11 +653,11 @@ func (s *SKV) readRecord(readData bool, skipEncryption bool) (recordType byte, k
 	}
 	recordBuf = append(recordBuf, encryptedKey...)
 
-	// Decrypt key (unless skipEncryption is true)
-	if skipEncryption {
+	// Decrypt key (unless skipEncryption is true). The encryption record has no key
+	if skipEncryption || keySize == 0 {
 		key = encryptedKey
 	} else {
-		key, err = s.encryptor.decrypt(encryptedKey)
+		key, err = s.encryptor.decryptKey(encryptedKey)
 		if err != nil {
 			return 0, nil, nil, 0, fmt.Errorf("error decrypting key: %w", err)
 		}
@@ -825,10 +838,10 @@ func (s *SKV) readRecord(readData bool, skipEncryption bool) (recordType byte, k
 			}
 
 			// Decrypt data after decompression (unless skipEncryption is true)
-			if skipEncryption {
+			if skipEncryption || keySize == 0 {
 				// Keep data as-is (encrypted) for backup
 			} else {
-				decryptedData, err := s.encryptor.decrypt(data)
+				decryptedData, err := s.encryptor.decryptValue(key, data)
 				if err != nil {
 					return 0, nil, nil, 0, fmt.Errorf("error decrypting data: %w", err)
 				}
@@ -1031,6 +1044,9 @@ func (s *SKV) rebuildCache() error {
 // ErrKeyNotFound is returned when the key is not found
 var ErrKeyNotFound = errors.New("key not found")
 
+// ErrLocked is returned when the database is already open, by this or another process
+var ErrLocked = errors.New("database is already open")
+
 // ErrKeyExists is returned when trying to insert a key that already exists
 var ErrKeyExists = errors.New("key already exists")
 
@@ -1225,6 +1241,11 @@ func (s *SKV) Verify() (*Stats, error) {
 			return nil, fmt.Errorf("database corruption detected at position 0x%x: %w", posAfterPadding, err)
 		}
 
+		if len(key) == 0 {
+			stats.HeaderSize += int64(recordSize) // Encryption record
+			continue
+		}
+
 		// Count the record
 		stats.TotalRecords++
 		totalKeySize += int64(len(key))
@@ -1338,12 +1359,7 @@ func (s *SKV) compactInternalCtx(ctx context.Context) error {
 	}()
 
 	// Write header to temp file
-	header := make([]byte, HeaderSize)
-	copy(header[0:3], HeaderMagic)
-	header[3] = byte(VersionMajor)
-	header[4] = byte(VersionMinor)
-	header[5] = byte(VersionPatch)
-	if _, err := tmpFile.Write(header); err != nil {
+	if _, err := tmpFile.Write(fileHeader(s.encryption)); err != nil {
 		tmpFile.Close()
 		s.logger.Error("Compact failed during header write",
 			Field{Key: "error", Value: err.Error()},
@@ -1713,6 +1729,9 @@ type BackupRecord struct {
 	Value    string `json:"value,omitempty"`     // Used when data is valid UTF-8 string
 	ValueB64 string `json:"value_b64,omitempty"` // Used when data is binary (base64 encoded)
 	IsBinary bool   `json:"is_binary"`           // True if ValueB64 is used
+
+	// Encryption parameters, only in the first record of an encrypted backup
+	Encryption string `json:"encryption,omitempty"`
 }
 
 // Backup creates a JSON backup of all key-value pairs in the database
@@ -1760,6 +1779,10 @@ func (s *SKV) Backup(filename string) error {
 		records = append(records, record)
 	}
 
+	if s.encryption != nil && len(records) > 0 {
+		records[0].Encryption = base64.StdEncoding.EncodeToString(s.encryption)
+	}
+
 	// Create the backup file
 	file, err := os.Create(filename)
 	if err != nil {
@@ -1778,8 +1801,8 @@ func (s *SKV) Backup(filename string) error {
 }
 
 // Restore loads key-value pairs from a JSON backup file
-// IMPORTANT: Restores data as-is (encrypted data stays encrypted)
-// If the backup was created from an encrypted database, this database must use the same encryption
+// If the backup was created from an encrypted database, this database must use the same
+// encryption and password. Otherwise it returns ErrWrongPassword or ErrEncrypted
 // This will overwrite existing keys with the same name
 // The operation is atomic: if there is an error, nothing is restored
 // The database is not cleared before restore - existing keys not in the backup remain
@@ -1801,6 +1824,11 @@ func (s *SKV) Restore(filename string) error {
 		return fmt.Errorf("error decoding backup JSON: %w", err)
 	}
 
+	source, err := s.backupEncryptor(records)
+	if err != nil {
+		return err
+	}
+
 	// Prepare all records. If a key is repeated, the last one is used
 	ops := make(map[string]putOp, len(records))
 	for _, record := range records {
@@ -1817,8 +1845,6 @@ func (s *SKV) Restore(filename string) error {
 			data = []byte(record.Value)
 		}
 
-		// Write the record WITHOUT encryption (skipEncryption=true)
-		// This preserves the data as-is from the backup
 		key := []byte(record.Key)
 		if record.KeyB64 != "" {
 			key, err = base64.StdEncoding.DecodeString(record.KeyB64)
@@ -1830,20 +1856,44 @@ func (s *SKV) Restore(filename string) error {
 			return fmt.Errorf("key cannot be empty")
 		}
 
-		encoded, err := s.encodeRecord(key, data)
+		key, err := source.decryptKey(key)
 		if err != nil {
-			return fmt.Errorf("error restoring key %q: %w", record.Key, err)
+			return fmt.Errorf("error decrypting key: %w", err)
 		}
-
-		// The cache is indexed by decrypted keys
-		decryptedKey, err := s.encryptor.decrypt(key)
+		if data, err = source.decryptValue(key, data); err != nil {
+			return fmt.Errorf("error decrypting value of key %q: %w", key, err)
+		}
+		op, err := s.newPutOp(key, data)
 		if err != nil {
-			return fmt.Errorf("error decrypting key for cache: %w", err)
+			return fmt.Errorf("error restoring key %q: %w", key, err)
 		}
-		ops[string(decryptedKey)] = putOp{key: string(decryptedKey), record: encoded, reload: true}
+		ops[op.key] = op
 	}
 
 	return s.commit(slices.Collect(maps.Values(ops)), nil)
+}
+
+// backupEncryptor returns the encryptor needed to read a backup. Its salt can be
+// different from the one of this database
+func (s *SKV) backupEncryptor(records []BackupRecord) (encryptor, error) {
+	if s.isPlain() {
+		if len(records) > 0 && records[0].Encryption != "" {
+			return nil, fmt.Errorf("error reading backup: %w", ErrEncrypted)
+		}
+		return s.encryptor, nil
+	}
+	if len(records) == 0 || records[0].Encryption == "" {
+		return legacyEncryptor(s.encryptionType, s.password) // Created by v0.8 or earlier
+	}
+	info, err := base64.StdEncoding.DecodeString(records[0].Encryption)
+	if err != nil {
+		return nil, fmt.Errorf("error decoding encryption parameters: %w", err)
+	}
+	source, err := openEncryptionInfo(info, s.encryptionType, s.password)
+	if err != nil {
+		return nil, fmt.Errorf("error reading backup: %w", err)
+	}
+	return source, nil
 }
 
 // GetBatchString retrieves multiple keys using strings

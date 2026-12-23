@@ -47,10 +47,10 @@ skv [options] <command> [arguments]
   - Example: `skv -c lz4 put mydb.skv key value`
 
 - `--encryption` or `-e <type>`: Set encryption algorithm for the database
-  - Values: `none` (default), `aes` (AES-256), `simplecipher` (custom XOR)
+  - Values: `none` (default), `aes` (AES-256-GCM), `simplecipher` (custom XOR)
   - Requires `--password` option when not `none`
   - Both keys and values are encrypted separately
-  - Encryption is applied BEFORE compression
+  - Compression has no effect together with `aes`
   - Example: `skv -e aes -p mypassword put secure.skv key value`
 
 - `--password` or `-p <password>`: Encryption/decryption password

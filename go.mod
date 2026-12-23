@@ -1,4 +1,3 @@
-// SKV v0.8.1
 module github.com/jncss/skv
 
 go 1.24.0

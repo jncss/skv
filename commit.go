@@ -72,11 +72,11 @@ func appendSize(buf []byte, baseType byte, size uint64) []byte {
 
 // newPutOp encrypts and compresses a key/value pair as configured
 func (s *SKV) newPutOp(key, data []byte) (putOp, error) {
-	encryptedKey, err := s.encryptor.encrypt(key)
+	encryptedKey, err := s.encryptor.encryptKey(key)
 	if err != nil {
 		return putOp{}, fmt.Errorf("key encryption error: %w", err)
 	}
-	encryptedData, err := s.encryptor.encrypt(data)
+	encryptedData, err := s.encryptor.encryptValue(key, data)
 	if err != nil {
 		return putOp{}, fmt.Errorf("data encryption error: %w", err)
 	}
@@ -477,6 +477,9 @@ func (s *SKV) scan(fn func(position int64, recordType byte, key []byte, size uin
 		if err != nil {
 			return &scanError{position, err}
 		}
+		if len(key) == 0 {
+			continue // Encryption record
+		}
 		if err := fn(position, recordType, key, size); err != nil {
 			return err
 		}
@@ -669,18 +672,17 @@ func AuditFile(name string, opts *Options) ([]KeyAudit, error) {
 	if opts == nil {
 		opts = DefaultOptions()
 	}
-	enc, err := createEncryptor(opts.Encryption, opts.EncryptionPassword)
-	if err != nil {
-		return nil, fmt.Errorf("error creating encryptor: %w", err)
-	}
 	file, err := os.Open(withExtension(name))
 	if err != nil {
 		return nil, fmt.Errorf("error opening file: %w", err)
 	}
 	defer file.Close()
 
-	s := &SKV{file: file, encryptor: enc, logger: NullLogger()}
+	s := &SKV{file: file, logger: NullLogger(), readOnly: true}
 	if err := s.verifyHeader(); err != nil {
+		return nil, err
+	}
+	if err := s.setupEncryption(opts); err != nil {
 		return nil, err
 	}
 

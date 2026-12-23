@@ -20,7 +20,7 @@ func mustOpen(t *testing.T, path string, opts *Options) *SKV {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	t.Cleanup(func() { db.file.Close() })
+	t.Cleanup(func() { db.Close() }) // Windows cannot remove open files
 	return db
 }
 
@@ -472,6 +472,7 @@ func modelOptions() map[string]*Options {
 		"snappy":     {Compression: CompressionSnappy},
 		"lz4":        {Compression: CompressionLZ4},
 		"aes":        aesOptions(),
+		"simple":     {Encryption: EncryptionSimpleCipher, EncryptionPassword: "x"},
 		"aes+snappy": {Compression: CompressionSnappy, Encryption: EncryptionAES, EncryptionPassword: "x"},
 	}
 }

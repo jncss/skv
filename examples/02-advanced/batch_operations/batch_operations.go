@@ -17,7 +17,7 @@ func main() {
 	}
 	defer db.Close()
 
-	fmt.Println("=== Batch Operations ===\n")
+	fmt.Print("=== Batch Operations ===\n\n")
 
 	// --- PutBatchString: Insert multiple keys at once ---
 	fmt.Println("1. Batch Insert with PutBatchString:")

@@ -56,5 +56,5 @@ plain records and has to be repaired by hand.
 ## Known limitations
 
 - A wrong password is not detected, and the AES mode is not authenticated. This requires a
-  format change and is planned for the next version.
-- Opening the same file twice is not prevented.
+  format change: see v0.9.0.
+- Opening the same file twice is not prevented until v0.9.0.

@@ -4,7 +4,7 @@ This example demonstrates how to use encryption in SKV to protect sensitive data
 
 ## Features Demonstrated
 
-1. **AES Encryption** - AES encryption with automatic key sizing (via EasyAES)
+1. **AES Encryption** - AES-256-GCM with a key derived from the password
 2. **SimpleCipher Encryption** - Custom cipher algorithm
 3. **Combined Encryption + Compression** - Data is encrypted BEFORE compression
 4. **Automatic Key/Value Encryption** - Both keys and values are encrypted separately
@@ -93,7 +93,6 @@ db, err := skv.OpenWithOptions("mydb.skv", opts)
 ## Dependencies
 
 This example requires:
-- `github.com/jncss/easyaes` - for EasyAES encryption
 - `github.com/jncss/simplecipher` - for SimpleCipher encryption
 
 Both are automatically installed when you run `go get` or `go mod tidy`.
