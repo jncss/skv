@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.9.1] - Unreleased
+## [0.9.1] - 2026-12-23
 
 ### Fixed
 - On Windows, `Open` could fail with "Access is denied" if another process was closing the database at that moment
