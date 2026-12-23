@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `Open` was slow in files with many deleted records between active ones: the time grew with the square of the number of records. The file format does not change
+
 ## [0.9.2] - 2026-12-23
 
 ### Fixed

@@ -454,17 +454,19 @@ func (e *scanError) Error() string {
 
 func (e *scanError) Unwrap() error { return e.err }
 
-// scan calls fn for every record in the file, including the deleted ones
-func (s *SKV) scan(fn func(position int64, recordType byte, key []byte, size uint64) error) error {
+// scan calls fn for every record in the file, in order and including the deleted
+// ones. The extent is the size of the record and the padding after it
+func (s *SKV) scan(fn func(position int64, recordType byte, key []byte, extent uint64) error) error {
 	if _, err := s.file.Seek(HeaderSize, io.SeekStart); err != nil {
 		return fmt.Errorf("error seeking past header: %w", err)
 	}
+	_, paddingErr := s.skipPaddingBytes()
 	for {
-		if _, err := s.skipPaddingBytes(); err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			return err
+		if paddingErr == io.EOF {
+			return nil
+		}
+		if paddingErr != nil {
+			return paddingErr
 		}
 		position, err := s.file.Seek(0, io.SeekCurrent)
 		if err != nil {
@@ -477,10 +479,12 @@ func (s *SKV) scan(fn func(position int64, recordType byte, key []byte, size uin
 		if err != nil {
 			return &scanError{position, err}
 		}
+		var padding int64
+		padding, paddingErr = s.skipPaddingBytes()
 		if len(key) == 0 {
 			continue // Encryption record
 		}
-		if err := fn(position, recordType, key, size); err != nil {
+		if err := fn(position, recordType, key, size+uint64(padding)); err != nil {
 			return err
 		}
 	}

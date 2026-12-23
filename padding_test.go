@@ -522,3 +522,198 @@ func TestScanRandomDatabases(t *testing.T) {
 		})
 	}
 }
+
+// oldRebuildCache is the implementation used until v0.9.2, which released the
+// deleted records one by one
+func (s *SKV) oldRebuildCache() error {
+	s.cache = make(map[string]int64)
+	s.stale = make(map[string][]int64)
+	s.freeSpace = make([]FreeSpace, 0)
+
+	var deleted []oldRecord
+	if _, err := s.file.Seek(HeaderSize, io.SeekStart); err != nil {
+		return fmt.Errorf("error seeking past header: %w", err)
+	}
+	for {
+		if _, err := s.skipPaddingBytes(); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return err
+		}
+		position, err := s.file.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return fmt.Errorf("error getting current position: %w", err)
+		}
+		recordType, key, _, size, err := s.readRecord(false, false)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return &scanError{position, err}
+		}
+		if len(key) == 0 {
+			continue // Encryption record
+		}
+		if isDeleted(recordType) {
+			deleted = append(deleted, oldRecord{position, size, recordType})
+			continue
+		}
+		keyStr := string(key)
+		if previous, exists := s.cache[keyStr]; exists {
+			s.stale[keyStr] = append(s.stale[keyStr], previous)
+		}
+		s.cache[keyStr] = position
+	}
+	for _, record := range deleted {
+		s.release(record)
+	}
+	return nil
+}
+
+// TestRebuildCacheRandom compares both implementations with random sequences of
+// active, deleted and encryption records, with or without padding, and files
+// that end in the middle of a record or with garbage
+func TestRebuildCacheRandom(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	encoder := &SKV{encryptor: &noEncryption{}}
+	dir := t.TempDir()
+	seen := map[string]int{}
+	for i := 0; i < 1500; i++ {
+		content := fileHeader(nil)
+		pad := func() {
+			if r.Intn(3) == 0 {
+				content = append(content, bytes.Repeat([]byte{PaddingByte}, r.Intn(30)*r.Intn(40))...)
+			}
+		}
+		pad()
+		deletedPercent := r.Intn(101)
+		for j := r.Intn(25); j > 0; j-- {
+			key := fmt.Sprint("key", r.Intn(30))
+			if r.Intn(15) == 0 {
+				key = "" // Encryption record
+			}
+			record, err := encoder.encodeRecord([]byte(key), make([]byte, r.Intn(3)*r.Intn(300)))
+			must(t, err)
+			var buf bytes.Buffer
+			must(t, record.writeTo(&buf))
+			if r.Intn(100) < deletedPercent {
+				buf.Bytes()[0] |= DeletedFlag
+			}
+			content = append(content, buf.Bytes()...)
+			pad()
+		}
+		switch r.Intn(6) {
+		case 0:
+			content = content[:HeaderSize+r.Intn(len(content)-HeaderSize+1)]
+		case 1:
+			garbage := make([]byte, r.Intn(20))
+			r.Read(garbage)
+			content = append(content, garbage...)
+		}
+
+		type result struct {
+			cache     map[string]int64
+			stale     map[string][]int64
+			freeSpace []FreeSpace
+			content   []byte
+			err       string
+		}
+		run := func(name string, rebuild func(*SKV) error) (res result) {
+			path := filepath.Join(dir, name)
+			must(t, os.WriteFile(path, content, 0644))
+			file, err := os.OpenFile(path, os.O_RDWR, 0644)
+			must(t, err)
+			defer file.Close()
+			db := &SKV{file: file, encryptor: &noEncryption{}, logger: NullLogger()}
+			if err := rebuild(db); err != nil {
+				res.err = err.Error() // The state is not used after an error
+			} else {
+				res.cache, res.stale, res.freeSpace = db.cache, db.stale, db.freeSpace
+			}
+			res.content, err = os.ReadFile(path)
+			must(t, err)
+			return res
+		}
+		want := run("old", (*SKV).oldRebuildCache)
+		got := run("new", (*SKV).rebuildCache)
+		if !reflect.DeepEqual(got, want) {
+			got.content, want.content = nil, nil
+			t.Fatalf("file %d:\ngot      %+v\nexpected %+v", i, got, want)
+		}
+		switch {
+		case want.err != "":
+			seen["error"]++
+		case len(want.content) < len(content):
+			seen["truncated"]++
+		}
+		if len(want.freeSpace) > 1 {
+			seen["free spaces"]++
+		}
+		if len(want.stale) > 0 {
+			seen["stale"]++
+		}
+	}
+	for _, name := range []string{"error", "truncated", "free spaces", "stale"} {
+		if seen[name] < 50 {
+			t.Errorf("only %d files with %s", seen[name], name)
+		}
+	}
+	t.Log(seen)
+}
+
+// TestScanReadError checks that a read error is not reported as a scanError,
+// which Open could take for an incomplete record that has to be discarded
+func TestScanReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.skv")
+	must(t, os.WriteFile(path, append(fileHeader(nil), PaddingByte), 0644))
+	file, err := os.OpenFile(path, os.O_WRONLY, 0644) // Reading fails
+	must(t, err)
+	defer file.Close()
+	db := &SKV{file: file, encryptor: &noEncryption{}, logger: NullLogger()}
+	err = db.rebuildCache()
+	var scanErr *scanError
+	if err == nil || errors.As(err, &scanErr) {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if oldErr := db.oldRebuildCache(); err == nil || oldErr == nil || err.Error() != oldErr.Error() {
+		t.Errorf("got %v, expected %v", err, oldErr)
+	}
+}
+
+// BenchmarkOpenFragmented has a deleted record between every two active ones.
+// The time per record must not depend on the number of records.
+func BenchmarkOpenFragmented(b *testing.B) {
+	encoder := &SKV{encryptor: &noEncryption{}}
+	for _, count := range []int{10000, 40000, 160000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			content := bytes.NewBuffer(fileHeader(nil))
+			for i := 0; i < count; i++ {
+				record, err := encoder.encodeRecord([]byte(fmt.Sprintf("key%07d", i)), make([]byte, 50))
+				if err != nil {
+					b.Fatal(err)
+				}
+				start := content.Len()
+				if err := record.writeTo(content); err != nil {
+					b.Fatal(err)
+				}
+				if i%2 == 1 {
+					content.Bytes()[start] |= DeletedFlag
+				}
+			}
+			path := filepath.Join(b.TempDir(), "fragmented.skv")
+			if err := os.WriteFile(path, content.Bytes(), 0644); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				db, err := Open(path)
+				if err != nil {
+					b.Fatal(err)
+				}
+				db.Close()
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*count), "ns/record")
+		})
+	}
+}
