@@ -1,8 +1,12 @@
 package skv
 
 import (
+	"fmt"
+	"maps"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -290,4 +294,80 @@ func TestCompactWithDeletesAndUpdates(t *testing.T) {
 	t.Logf("Space saved: %d bytes (%.1f%%)",
 		statsBefore.FileSize-statsAfter.FileSize,
 		float64(statsBefore.FileSize-statsAfter.FileSize)/float64(statsBefore.FileSize)*100)
+}
+
+// TestCompactMemory checks that the memory allocated by Compact depends on the
+// size of the records. Until v0.9.4 it was at least 32 KB for each one.
+func TestCompactMemory(t *testing.T) {
+	const count = 2000
+	db := mustOpen(t, filepath.Join(t.TempDir(), "small.skv"), nil)
+	items := make(map[string]string)
+	for i := 0; i < count; i++ {
+		items[fmt.Sprint("key", i)] = "a small value"
+	}
+	must(t, db.PutBatchString(items))
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	must(t, db.Compact())
+	runtime.ReadMemStats(&after)
+	if perRecord := (after.TotalAlloc - before.TotalAlloc) / count; perRecord > 4096 {
+		t.Errorf("%d bytes allocated for each record", perRecord)
+	}
+}
+
+// TestCompactRecordSizes compacts records whose size is around the size of the
+// blocks used to copy them, and checks that they are copied byte by byte
+func TestCompactRecordSizes(t *testing.T) {
+	const block = 32 * 1024
+	var sizes []int
+	for _, size := range []int{0, 1, 255, 256, block, 2 * block, 5 * block} {
+		// The record is some bytes longer than the value
+		for i := size - 20; i <= size+1; i++ {
+			sizes = append(sizes, max(i, 0))
+		}
+	}
+	for name, opts := range modelOptions() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "db.skv")
+			db := mustOpen(t, path, opts)
+			r := rand.New(rand.NewSource(1))
+			want := model{}
+			for i, size := range sizes {
+				value := make([]byte, size)
+				r.Read(value[:r.Intn(size+1)]) // The rest can be compressed
+				want[fmt.Sprint("key", i)] = string(value)
+			}
+			must(t, db.PutBatchString(want))
+			must(t, db.PutString("deleted", "x"))
+			must(t, db.DeleteString("deleted"))
+
+			// records returns the bytes of each record in the file
+			records := func() (map[string]string, int) {
+				content, err := os.ReadFile(path)
+				must(t, err)
+				found, total := map[string]string{}, 0
+				for key, position := range db.cache {
+					record, err := db.recordAt(position)
+					must(t, err)
+					found[key] = string(content[position : position+int64(record.size)])
+					total += int(record.size)
+				}
+				return found, len(content) - total
+			}
+			before, _ := records()
+			must(t, db.Compact())
+			after, rest := records()
+			if !maps.Equal(before, after) {
+				t.Error("the records are not the same after Compact")
+			}
+			if header := len(fileHeader(db.encryption)); rest != header {
+				t.Errorf("%d bytes do not belong to any record, expected %d", rest, header)
+			}
+			must(t, want.check(db))
+			db = reopen(t, db, opts)
+			must(t, want.check(db))
+		})
+	}
 }

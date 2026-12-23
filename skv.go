@@ -26,7 +26,7 @@ const (
 	HeaderSize   = 6     // Total header size: 3 bytes magic + 3 bytes version
 	VersionMajor = 0     // Major version number
 	VersionMinor = 9     // Minor version number
-	VersionPatch = 4     // Patch version number
+	VersionPatch = 5     // Patch version number
 )
 
 // Record type based on the size of the data field
@@ -1414,7 +1414,9 @@ func (s *SKV) compactInternalCtx(ctx context.Context) error {
 			tmpFile.Close()
 			return fmt.Errorf("error getting position in temp file: %w", err)
 		}
-		if _, err := io.Copy(tmpFile, io.NewSectionReader(s.file, position, int64(record.size))); err != nil {
+		// CopyN allocates a buffer for the size of the record, up to 32 KB
+		size := int64(record.size)
+		if _, err := io.CopyN(tmpFile, io.NewSectionReader(s.file, position, size), size); err != nil {
 			tmpFile.Close()
 			return fmt.Errorf("error copying record: %w", err)
 		}
