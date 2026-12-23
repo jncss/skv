@@ -405,7 +405,7 @@ A: Yes. Encryption is transparent to all SKV operations including transactions.
 A: Yes. Keys in indexes are also encrypted.
 
 **Q: Does encryption work with WAL?**  
-A: Yes. WAL entries are also encrypted.
+A: Yes. Since v0.8.1 the WAL only contains file positions. Earlier versions wrote keys and values to the WAL **in plain text**, and left them there after a transaction. Opening and closing the database with v0.8.1 removes them.
 
 **Q: Is there a performance difference between encryption types?**  
 A: SimpleCipher is slightly faster but less secure. Use AES (EncryptionAES) for production.

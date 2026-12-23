@@ -374,19 +374,22 @@ func TestFreeSpaceReuse(t *testing.T) {
 		_, _ = db.Verify()
 		fileSize1, _ := db.file.Seek(0, 2) // Get file size
 
-		// Update with same size
+		// Update with same size. The new record is written before erasing the old
+		// one, so the file needs room for one more record, but it must not keep growing
+		for i := 0; i < 20; i++ {
+			db.Update([]byte("key1"), []byte("valueX"))
+		}
 		db.Update([]byte("key1"), []byte("value2"))
 
 		stats2, _ := db.Verify()
 		fileSize2, _ := db.file.Seek(0, 2)
 
-		// Should have 1 total record (space was reused)
-		if stats2.TotalRecords != 1 {
-			t.Errorf("Expected 1 total record after same-size update, got: %d", stats2.TotalRecords)
+		if stats2.ActiveRecords != 1 || stats2.TotalRecords > 2 {
+			t.Errorf("Expected 1 active and at most 2 total records, got: %+v", stats2)
 		}
 
-		// File should not grow (or grow minimally due to padding)
-		if fileSize2 > fileSize1+10 { // Allow small padding
+		recordSize := fileSize1 - HeaderSize
+		if fileSize2 > fileSize1+recordSize {
 			t.Errorf("File grew too much: before=%d, after=%d", fileSize1, fileSize2)
 		}
 
@@ -413,13 +416,15 @@ func TestFreeSpaceReuse(t *testing.T) {
 
 		fileSize1, _ := db.file.Seek(0, 2)
 
-		// Update with smaller size
-		db.Update([]byte("key2"), []byte("short"))
+		// Update with smaller size, repeatedly
+		for i := 0; i < 20; i++ {
+			db.Update([]byte("key2"), []byte("short"))
+		}
 
 		fileSize2, _ := db.file.Seek(0, 2)
 
-		// File should not grow
-		if fileSize2 > fileSize1 {
+		// File should not grow by more than one record
+		if fileSize2 > fileSize1+(fileSize1-HeaderSize) {
 			t.Errorf("File grew when updating to smaller value: before=%d, after=%d", fileSize1, fileSize2)
 		}
 
@@ -430,7 +435,7 @@ func TestFreeSpaceReuse(t *testing.T) {
 		}
 	})
 
-	// Test 3: Update with larger size creates new record at end (old record truncated if at end)
+	// Test 3: Update with larger size creates new record at end
 	t.Run("LargerSize", func(t *testing.T) {
 		testFile := "test_freespace_larger.skv"
 		os.Remove(testFile)
@@ -446,13 +451,8 @@ func TestFreeSpaceReuse(t *testing.T) {
 		db.Put([]byte("key1"), []byte("first"))
 		db.Put([]byte("key3"), []byte("v"))
 
-		stats1, err := db.Verify()
-		if err != nil {
-			t.Fatalf("Verify failed: %v", err)
-		}
-
-		// Update key3 with much larger size - old record is at end, will be truncated
-		// New record goes at end
+		// Update key3 with much larger size - new record goes at end and the old one
+		// becomes free space
 		db.Update([]byte("key3"), []byte("very-long-value-that-wont-fit"))
 
 		stats2, err := db.Verify()
@@ -460,15 +460,8 @@ func TestFreeSpaceReuse(t *testing.T) {
 			t.Fatalf("Verify failed: %v", err)
 		}
 
-		// With truncation: old record removed, new added = same total
-		// Total should still be 2 (key1 + key3_new), old key3 was truncated
-		if stats2.TotalRecords != stats1.TotalRecords {
-			t.Errorf("Expected same total records after truncation, before: %d, after: %d", stats1.TotalRecords, stats2.TotalRecords)
-		}
-
-		// No deleted records (old one was truncated)
-		if stats2.DeletedRecords != 0 {
-			t.Errorf("Expected 0 deleted records after truncation, got: %d", stats2.DeletedRecords)
+		if stats2.ActiveRecords != 2 || stats2.DeletedRecords != 1 {
+			t.Errorf("Expected 2 active and 1 deleted records, got: %+v", stats2)
 		}
 	})
 
