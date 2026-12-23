@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.9.0] - Unreleased
+## [0.9.0] - 2026-12-23
 
 ### Added
 - **AES-256-GCM encryption** with a key derived from the password (PBKDF2) for new databases. Databases encrypted by earlier versions keep working with their original encryption
