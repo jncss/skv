@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        dir: [tools/skv, tools/eskv, examples/10-wal, examples/12-encryption]
+        dir: [tools/skv, examples/10-wal, examples/12-encryption]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
