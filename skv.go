@@ -26,7 +26,7 @@ const (
 	HeaderSize   = 6     // Total header size: 3 bytes magic + 3 bytes version
 	VersionMajor = 0     // Major version number
 	VersionMinor = 9     // Minor version number
-	VersionPatch = 2     // Patch version number
+	VersionPatch = 3     // Patch version number
 )
 
 // Record type based on the size of the data field
@@ -324,19 +324,24 @@ func (s *SKV) coalesceFreeSpaces(position int64, size uint64) {
 		s.freeSpace = append(s.freeSpace[:idx], s.freeSpace[idx+1:]...)
 	}
 
-	// Check if the merged free space extends to the end of the file
+	s.addFreeSpace(FreeSpace{position: mergedPosition, size: mergedSize})
+}
+
+// addFreeSpace adds a free space that is not adjacent to any other to the list,
+// or truncates the file if it extends to the end
+func (s *SKV) addFreeSpace(space FreeSpace) {
 	fileInfo, err := s.file.Stat()
 	if err == nil {
 		fileSize := fileInfo.Size()
-		mergedEnd := mergedPosition + int64(mergedSize)
+		end := space.position + int64(space.size)
 
-		if mergedEnd >= fileSize {
+		if end >= fileSize {
 			// Free space is at the end of the file - truncate instead of keeping as free space
-			if err := s.file.Truncate(mergedPosition); err == nil {
+			if err := s.file.Truncate(space.position); err == nil {
 				if err := s.file.Sync(); err == nil {
 					s.logger.Debug("Truncated file after delete",
-						Field{Key: "new_size", Value: mergedPosition},
-						Field{Key: "freed_bytes", Value: mergedSize})
+						Field{Key: "new_size", Value: space.position},
+						Field{Key: "freed_bytes", Value: space.size})
 					return // Don't add to freeSpace list
 				}
 			}
@@ -344,11 +349,7 @@ func (s *SKV) coalesceFreeSpaces(position int64, size uint64) {
 		}
 	}
 
-	// Add the merged free space
-	s.freeSpace = append(s.freeSpace, FreeSpace{
-		position: mergedPosition,
-		size:     mergedSize,
-	})
+	s.freeSpace = append(s.freeSpace, space)
 }
 
 // FreeSpace represents a deleted record that can be reused
@@ -1030,10 +1031,14 @@ func (s *SKV) rebuildCache() error {
 	s.stale = make(map[string][]int64)
 	s.freeSpace = make([]FreeSpace, 0)
 
-	var deleted []oldRecord
-	err := s.scan(func(position int64, recordType byte, key []byte, size uint64) error {
+	err := s.scan(func(position int64, recordType byte, key []byte, extent uint64) error {
 		if isDeleted(recordType) {
-			deleted = append(deleted, oldRecord{position, size, recordType})
+			// Records come in order: only the last free space can be adjacent
+			if last := len(s.freeSpace) - 1; last >= 0 && s.freeSpace[last].position+int64(s.freeSpace[last].size) == position {
+				s.freeSpace[last].size += extent
+			} else {
+				s.freeSpace = append(s.freeSpace, FreeSpace{position, extent})
+			}
 			return nil
 		}
 		// Files written by v0.8.0 and earlier can have several active records for
@@ -1052,8 +1057,11 @@ func (s *SKV) rebuildCache() error {
 		s.logger.Warn("Some keys have more than one active record; see AuditFile",
 			Field{Key: "keys", Value: len(s.stale)})
 	}
-	for _, record := range deleted {
-		s.release(record)
+	// The last free space can be at the end of the file
+	if last := len(s.freeSpace) - 1; last >= 0 {
+		space := s.freeSpace[last]
+		s.freeSpace = s.freeSpace[:last]
+		s.addFreeSpace(space)
 	}
 	return nil
 }
