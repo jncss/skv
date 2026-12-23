@@ -51,7 +51,7 @@ Every SKV file starts with a 6-byte header:
 | Magic | 3 bytes | Always "SKV" (0x53 0x4B 0x56) to identify the file format |
 | Version | 3 bytes | Version number: Major.Minor.Patch (e.g., 0.9.0) |
 
-**Current version:** 0.9.1
+**Current version:** 0.9.2
 
 ### Record Format
 
