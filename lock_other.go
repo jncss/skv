@@ -11,3 +11,6 @@ func lockFile(*os.File) error { return nil }
 
 // isSharingViolation is only relevant in Windows
 func isSharingViolation(error) bool { return false }
+
+// isAccessDenied is only relevant in Windows
+func isAccessDenied(error) bool { return false }

@@ -37,3 +37,9 @@ func lockFile(file *os.File) error {
 func isSharingViolation(err error) bool {
 	return errors.Is(err, syscall.Errno(32))
 }
+
+// isAccessDenied reports whether the access to a file was denied, which happens
+// with files that are being removed
+func isAccessDenied(err error) bool {
+	return errors.Is(err, syscall.ERROR_ACCESS_DENIED)
+}

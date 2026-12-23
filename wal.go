@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // WAL (Write-Ahead Log) provides durability guarantees by logging operations
@@ -112,11 +113,19 @@ func OpenWAL(path string, logger Logger) (*WAL, error) {
 // openLocked opens or creates a file and locks it. The WAL also acts as the lock
 // of the database, because it stays open and is not replaced when compacting
 func openLocked(path string) (*os.File, error) {
-	for {
+	const maxRetries = 20
+	for retries := 0; ; {
 		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
 		if err != nil {
 			if isSharingViolation(err) {
 				return nil, ErrLocked // Another process is removing it
+			}
+			// Windows also denies the access for a moment after a file is removed,
+			// but it can be a real lack of permissions
+			if isAccessDenied(err) && retries < maxRetries {
+				retries++
+				time.Sleep(10 * time.Millisecond)
+				continue
 			}
 			return nil, err
 		}
