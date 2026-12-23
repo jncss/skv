@@ -26,7 +26,7 @@ const (
 	HeaderSize   = 6     // Total header size: 3 bytes magic + 3 bytes version
 	VersionMajor = 0     // Major version number
 	VersionMinor = 9     // Minor version number
-	VersionPatch = 3     // Patch version number
+	VersionPatch = 4     // Patch version number
 )
 
 // Record type based on the size of the data field
@@ -776,7 +776,7 @@ func (s *SKV) readRecord(readData bool, skipEncryption bool) (recordType byte, k
 			// Stream data through hasher in chunks without keeping in memory
 			const chunkSize = 64 * 1024
 			remaining := dataSize
-			chunk := make([]byte, chunkSize)
+			chunk := make([]byte, min(dataSize, chunkSize))
 
 			for remaining > 0 {
 				toRead := remaining
