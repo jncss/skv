@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
+	"maps"
+	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -17,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jncss/skv"
 	"github.com/labstack/echo/v4"
@@ -24,120 +29,233 @@ import (
 )
 
 const (
-	serverURL = "http://localhost:8011/"
-	port      = ":8011"
+	// Només s'escolta a la màquina local: l'API dona accés al sistema de fitxers
+	listenAddr = "localhost:8011"
+	serverURL  = "http://localhost:8011/"
+
+	// Temps màxim d'espera fins que el navegador carrega la pàgina
+	startupTimeout = 60 * time.Second
+	// Temps sense senyals d'una pàgina per considerar-la tancada. Ha de ser llarg:
+	// els navegadors alenteixen els temporitzadors de les pestanyes en segon pla
+	clientTimeout = 10 * time.Minute
+	// Marge després de tancar l'última pàgina, per si només s'està recarregant
+	closeGrace = 5 * time.Second
+
+	idleTimeout = 5 * time.Minute
 )
 
 var (
-	// Heartbeat tracking
-	lastHeartbeat  time.Time
-	heartbeatMutex sync.RWMutex
-	// Database connection pool
-	dbPool      = make(map[string]*dbConnection)
-	dbPoolMutex sync.RWMutex
-	// Current working directory
-	baseDir string
+	clients = newClientTracker(time.Now())
+	dbPool  = &connectionPool{conns: make(map[string]*dbConnection)}
+
+	// Directori de treball
+	baseDir = workingDir()
 )
 
-func init() {
-	// Obtenir el directori de treball actual
-	var err error
-	baseDir, err = os.Getwd()
+func workingDir() string {
+	dir, err := os.Getwd()
 	if err != nil {
-		baseDir = "."
+		return "."
 	}
-} // dbConnection gestiona l'accés concurrent a una base de dades
+	return dir
+}
+
+// clientTracker sap quines pàgines hi ha obertes, per tancar el servidor quan
+// no en queda cap
+type clientTracker struct {
+	mu         sync.Mutex
+	seen       map[string]time.Time
+	connected  bool // Alguna pàgina s'ha connectat
+	emptySince time.Time
+}
+
+func newClientTracker(now time.Time) *clientTracker {
+	return &clientTracker{seen: make(map[string]time.Time), emptySince: now}
+}
+
+func (t *clientTracker) alive(id string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.seen[id] = now
+	t.connected = true
+}
+
+func (t *clientTracker) closed(id string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.seen, id)
+	t.emptySince = now
+}
+
+// allClosed indica si ja no queda cap pàgina oberta
+func (t *clientTracker) allClosed(now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for id, last := range t.seen {
+		if now.Sub(last) > clientTimeout {
+			delete(t.seen, id)
+		}
+	}
+	if len(t.seen) > 0 {
+		return false
+	}
+	if !t.connected {
+		return now.Sub(t.emptySince) > startupTimeout
+	}
+	return now.Sub(t.emptySince) > closeGrace
+}
+
+// dbConnection gestiona l'accés a una base de dades. El mutex protegeix tots els
+// camps i es manté bloquejat mentre es fa servir la base de dades
 type dbConnection struct {
-	db       *skv.SKV
-	filepath string
-	opts     *skv.Options
 	mu       sync.Mutex
-	refCount int
+	db       *skv.SKV // nil si està tancada
+	opts     *skv.Options
 	lastUsed time.Time
 }
 
-// getOrCreateDB obté o crea una connexió a la BD de forma segura
-func getOrCreateDB(filepath string, opts *skv.Options) (*dbConnection, error) {
-	dbPoolMutex.Lock()
-	defer dbPoolMutex.Unlock()
-
-	// Si ja existeix, incrementar refCount
-	if conn, exists := dbPool[filepath]; exists {
-		conn.refCount++
-		conn.lastUsed = time.Now()
-		return conn, nil
+func (conn *dbConnection) close() error {
+	if conn.db == nil {
+		return nil
 	}
-
-	// Crear nova connexió
-	db, err := skv.OpenWithOptions(filepath, opts)
-	if err != nil {
-		return nil, err
-	}
-
-	conn := &dbConnection{
-		db:       db,
-		filepath: filepath,
-		opts:     opts,
-		refCount: 1,
-		lastUsed: time.Now(),
-	}
-
-	dbPool[filepath] = conn
-	return conn, nil
+	err := conn.db.Close()
+	conn.db = nil
+	conn.opts = nil
+	return err
 }
 
-// releaseDB allibera una connexió (decrementar refCount)
-func releaseDB(filepath string) {
-	dbPoolMutex.Lock()
-	defer dbPoolMutex.Unlock()
-
-	if conn, exists := dbPool[filepath]; exists {
-		conn.refCount--
-		conn.lastUsed = time.Now()
-	}
+// connectionPool manté obertes les bases de dades que s'estan fent servir
+type connectionPool struct {
+	mu    sync.Mutex
+	conns map[string]*dbConnection // Per ruta absoluta
 }
 
-// withDB executa una funció amb accés exclusiu a la BD
-func withDB(filepath string, opts *skv.Options, fn func(*skv.SKV) error) error {
-	conn, err := getOrCreateDB(filepath, opts)
-	if err != nil {
-		return err
+// lock retorna la connexió d'un fitxer, oberta o no, amb accés exclusiu. S'ha
+// d'alliberar amb conn.mu.Unlock
+func (p *connectionPool) lock(path string) *dbConnection {
+	p.mu.Lock()
+	conn, exists := p.conns[path]
+	if !exists {
+		conn = &dbConnection{}
+		p.conns[path] = conn
 	}
-	defer releaseDB(filepath)
+	p.mu.Unlock()
 
-	// Bloquejar accés exclusiu a aquesta BD
 	conn.mu.Lock()
+	return conn
+}
+
+func (p *connectionPool) all() map[string]*dbConnection {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return maps.Clone(p.conns)
+}
+
+// closeIdle tanca les connexions inactives
+func (p *connectionPool) closeIdle(now time.Time) {
+	for path, conn := range p.all() {
+		if !conn.mu.TryLock() {
+			continue // S'està fent servir
+		}
+		if conn.db != nil && now.Sub(conn.lastUsed) > idleTimeout {
+			if err := conn.close(); err != nil {
+				log.Printf("Error closing %s: %v", path, err)
+			} else {
+				log.Printf("Closed idle connection: %s", path)
+			}
+		}
+		conn.mu.Unlock()
+	}
+}
+
+// closeAll tanca totes les connexions, esperant les operacions en curs
+func (p *connectionPool) closeAll() {
+	for path, conn := range p.all() {
+		conn.mu.Lock()
+		if conn.db != nil {
+			if err := conn.close(); err != nil {
+				log.Printf("Error closing %s: %v", path, err)
+			} else {
+				log.Printf("Closed connection: %s", path)
+			}
+		}
+		conn.mu.Unlock()
+	}
+}
+
+// withDB executa una funció amb accés exclusiu a una BD existent
+func withDB(path string, opts *skv.Options, fn func(*skv.SKV) error) error {
+	conn := dbPool.lock(path)
 	defer conn.mu.Unlock()
 
-	return fn(conn.db)
-}
+	// Sense aquesta comprovació, SKV crearia el fitxer
+	if _, err := os.Stat(path); err != nil {
+		conn.close()
+		return err
+	}
 
-// cleanupIdleConnections tanca connexions inactives
-func cleanupIdleConnections() {
-	dbPoolMutex.Lock()
-	defer dbPoolMutex.Unlock()
-
-	now := time.Now()
-	for filepath, conn := range dbPool {
-		// Tancar si no s'ha usat en 5 minuts i no té referències actives
-		if conn.refCount == 0 && now.Sub(conn.lastUsed) > 5*time.Minute {
-			conn.db.Close()
-			delete(dbPool, filepath)
-			log.Printf("Closed idle connection: %s", filepath)
+	// Una connexió oberta només es pot reutilitzar amb la mateixa contrasenya
+	if conn.db != nil && (conn.opts.Encryption != opts.Encryption ||
+		conn.opts.EncryptionPassword != opts.EncryptionPassword) {
+		if err := conn.close(); err != nil {
+			return err
 		}
 	}
+
+	if conn.db == nil {
+		db, err := skv.OpenWithOptions(path, opts)
+		if err != nil {
+			return err
+		}
+		conn.db = db
+		conn.opts = opts
+	}
+	conn.lastUsed = time.Now()
+
+	err := fn(conn.db)
+	if err != nil && !errors.Is(err, skv.ErrKeyExists) && !errors.Is(err, skv.ErrKeyNotFound) {
+		// Després d'una escriptura fallida pot ser necessari tornar a obrir la BD
+		conn.close()
+	}
+	return err
 }
 
-// closeAllConnections tanca totes les connexions (quan es tanca el servidor)
-func closeAllConnections() {
-	dbPoolMutex.Lock()
-	defer dbPoolMutex.Unlock()
-
-	for filepath, conn := range dbPool {
-		conn.db.Close()
-		log.Printf("Closed connection: %s", filepath)
+// resolvePath valida el nom d'una base de dades i retorna la seva ruta absoluta,
+// de manera que cada fitxer tingui una única connexió
+func resolvePath(name string) (string, error) {
+	if name == "" {
+		return "", errors.New("Filename is required")
 	}
-	dbPool = make(map[string]*dbConnection)
+	if !strings.HasSuffix(name, ".skv") {
+		return "", errors.New("Only .skv files allowed")
+	}
+	if !filepath.IsAbs(name) {
+		name = filepath.Join(baseDir, name)
+	}
+	return filepath.Clean(name), nil
+}
+
+// isAccessError indica si un error no té res a veure amb el contingut del fitxer
+func isAccessError(err error) bool {
+	return errorStatus(err) != http.StatusInternalServerError
+}
+
+func errorStatus(err error) int {
+	switch {
+	case errors.Is(err, skv.ErrWrongPassword), errors.Is(err, skv.ErrEncrypted):
+		return http.StatusUnauthorized
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, skv.ErrKeyNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, fs.ErrPermission):
+		return http.StatusForbidden
+	case errors.Is(err, skv.ErrLocked), errors.Is(err, skv.ErrKeyExists):
+		return http.StatusConflict
+	}
+	return http.StatusInternalServerError
+}
+
+func sendError(c echo.Context, message string, err error) error {
+	return c.String(errorStatus(err), message+": "+err.Error())
 }
 
 // Funció per obrir la URL en el navegador en mode aplicació (sense barra d'URL)
@@ -180,20 +298,12 @@ func openBrowser(url string) error {
 			"google-chrome",
 			"chromium-browser",
 			"chromium",
-			"flatpak", // S'usarà amb args especials més endavant
 		})
 		if chromePath != "" {
 			// Si és Flatpak, usar comandament especial
 			if chromePath == "flatpak" {
-				// Intentar Google Chrome Flatpak
-				if exec.Command("flatpak", "list", "--app").Run() == nil {
-					cmd = "flatpak"
-					args = []string{"run", "com.google.Chrome", "--app=" + url, "--window-size=1400,900"}
-				} else {
-					// Fallback si Flatpak no està disponible
-					cmd = "xdg-open"
-					args = []string{url}
-				}
+				cmd = "flatpak"
+				args = []string{"run", "com.google.Chrome", "--app=" + url, "--window-size=1400,900"}
 			} else {
 				cmd = chromePath
 				args = []string{"--app=" + url, "--window-size=1400,900"}
@@ -268,6 +378,8 @@ func indexHandler(c echo.Context) error {
 		.toast.error { background: linear-gradient(135deg, #ef4444, #dc2626); }
 		.toast.warning { background: linear-gradient(135deg, #f59e0b, #d97706); }
 		.toast.info { background: linear-gradient(135deg, #3b82f6, #2563eb); }
+		.toast span { white-space: pre-line; overflow-wrap: anywhere; }
+		@keyframes slideOut { from { transform: translateX(0); opacity: 1; } to { transform: translateX(400px); opacity: 0; } }
 		@keyframes slideIn { from { transform: translateX(400px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
 	</style>
 </head>
@@ -686,12 +798,14 @@ func indexHandler(c echo.Context) error {
 
 	<script>
 		let allRecords = [];
+		let shownRecords = []; // The ones that match the search
 		let currentFileName = null;
 		let currentPath = '';
 		let editMode = 'text';
-		let editingIndex = -1;
+		let editingRecord = null;
+		let editCRLF = false; // The text being edited uses Windows line endings
 		let isAddMode = false;
-		let deletingKey = null;
+		let deletingRecord = null;
 		let currentPage = 0;
 		const pageSize = 50;
 
@@ -707,7 +821,7 @@ func indexHandler(c echo.Context) error {
 			};
 			
 			toast.className = 'toast ' + type;
-			toast.innerHTML = '<i class="fas ' + (icons[type] || icons.info) + '"></i><span>' + message + '</span>';
+			toast.innerHTML = '<i class="fas ' + (icons[type] || icons.info) + '"></i><span>' + escapeHtml(message) + '</span>';
 			container.appendChild(toast);
 			
 			setTimeout(function() {
@@ -721,11 +835,21 @@ func indexHandler(c echo.Context) error {
 			refreshFileList();
 			
 			// Start heartbeat to keep server alive
-			setInterval(function() {
-				fetch('/api/heartbeat', { method: 'POST' }).catch(function() {
+			const clientId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+			function heartbeat() {
+				fetch('/api/heartbeat?id=' + clientId, { method: 'POST' }).catch(function() {
 					// Server might be down, ignore errors
 				});
-			}, 3000); // Send heartbeat every 3 seconds
+			}
+			heartbeat();
+			setInterval(heartbeat, 3000); // Send heartbeat every 3 seconds
+			window.addEventListener('pageshow', function(e) {
+				if (e.persisted) heartbeat();
+			});
+			// Tell the server that this page is closed
+			window.addEventListener('pagehide', function() {
+				navigator.sendBeacon('/api/bye?id=' + clientId);
+			});
 			
 			// Add keyboard support for bulk insert
 			document.addEventListener('keydown', function(e) {
@@ -750,7 +874,7 @@ func indexHandler(c echo.Context) error {
 				updateBreadcrumb();
 				displayFilesList(data);
 			} catch (error) {
-				showToast('Error loading files: ' + error.message);
+				showToast('Error loading files: ' + error.message, 'error');
 			}
 		}
 
@@ -786,10 +910,9 @@ func indexHandler(c echo.Context) error {
 				}
 				html += ' <i class="fas fa-chevron-right text-xs text-slate-400 mx-1"></i> ';
 				if (idx === parts.length - 1) {
-					html += '<span class="font-semibold text-slate-800">' + part + '</span>';
+					html += '<span class="font-semibold text-slate-800">' + escapeHtml(part) + '</span>';
 				} else {
-					const p = path;
-					html += '<button onclick="navigateTo(\'' + p + '\')" class="hover:text-blue-600 transition">' + part + '</button>';
+					html += '<button data-path="' + escapeHtml(path) + '" onclick="navigateTo(this.dataset.path)" class="hover:text-blue-600 transition">' + escapeHtml(part) + '</button>';
 				}
 			});
 			
@@ -820,9 +943,9 @@ func indexHandler(c echo.Context) error {
 				} else {
 					newPath = currentPath + '/' + folder.name;
 				}
-				html += '<div class="item-hover flex items-center gap-3 p-3 rounded-lg cursor-pointer border border-transparent hover:border-blue-200" onclick="navigateTo(\'' + newPath + '\')">';
+				html += '<div class="item-hover flex items-center gap-3 p-3 rounded-lg cursor-pointer border border-transparent hover:border-blue-200" data-path="' + escapeHtml(newPath) + '" onclick="navigateTo(this.dataset.path)">';
 				html += '<i class="fas fa-folder text-xl text-blue-500"></i>';
-				html += '<span class="flex-1 text-sm text-blue-700 font-medium">' + folder.name + '</span>';
+				html += '<span class="flex-1 text-sm text-blue-700 font-medium">' + escapeHtml(folder.name) + '</span>';
 				html += '<i class="fas fa-chevron-right text-xs text-slate-400"></i>';
 				html += '</div>';
 			});
@@ -840,9 +963,9 @@ func indexHandler(c echo.Context) error {
 				const isActive = currentFileName === fullPath;
 				html += '<div class="item-hover flex items-center gap-2 p-2 rounded-lg border ' + (isActive ? 'border-blue-300 bg-blue-50' : 'border-transparent') + '">';
 				html += '<i class="fas fa-database text-lg ' + (isActive ? 'text-blue-600' : 'text-slate-400') + '"></i>';
-				html += '<button onclick="openFile(\'' + fullPath + '\')" class="flex-1 text-left text-sm ' + (isActive ? 'font-semibold text-blue-700' : 'text-slate-700') + '">' + file.name + '</button>';
+				html += '<button data-path="' + escapeHtml(fullPath) + '" onclick="openFile(this.dataset.path)" class="flex-1 text-left text-sm ' + (isActive ? 'font-semibold text-blue-700' : 'text-slate-700') + '">' + escapeHtml(file.name) + '</button>';
 				html += '<span class="text-xs text-slate-500 font-medium px-2 py-1 bg-slate-100 rounded">' + formatBytes(file.size) + '</span>';
-				html += '<button onclick="deleteFile(\'' + fullPath + '\')" class="text-red-500 hover:text-red-700 hover:bg-red-50 p-2 rounded transition" title="Delete file"><i class="fas fa-trash-alt"></i></button>';
+				html += '<button data-path="' + escapeHtml(fullPath) + '" onclick="deleteFile(this.dataset.path)" class="text-red-500 hover:text-red-700 hover:bg-red-50 p-2 rounded transition" title="Delete file"><i class="fas fa-trash-alt"></i></button>';
 				html += '</div>';
 			});
 			container.innerHTML = html;
@@ -850,13 +973,17 @@ func indexHandler(c echo.Context) error {
 
 	async function openFile(filename) {
 		currentFileName = filename;
+		document.getElementById('searchInput').value = '';
+		currentPage = 0;
 		await loadFile();
 		await refreshFileList();
-	}		async function deleteFile(filename) {
+	}
+
+		async function deleteFile(filename) {
 			if (!confirm('Are you sure you want to delete the file ' + filename + '?')) return;
 			
 			try {
-				const response = await fetch('/api/files/' + encodeURIComponent(filename), {
+				const response = await fetch('/api/files?file=' + encodeURIComponent(filename), {
 					method: 'DELETE'
 				});
 				if (!response.ok) {
@@ -870,7 +997,7 @@ func indexHandler(c echo.Context) error {
 				showToast('File deleted successfully!', 'success');
 				await refreshFileList();
 			} catch (error) {
-				showToast('Error deleting file: ' + error.message);
+				showToast('Error deleting file: ' + error.message, 'error');
 			}
 		}
 
@@ -886,49 +1013,70 @@ func indexHandler(c echo.Context) error {
 			}
 		}
 
+		// Encryption parameters to add to a request
+		function encryptionParams() {
+			const encryption = document.getElementById('encryptionType').value;
+			if (encryption === 'none') return {};
+			return { encryption: encryption, password: document.getElementById('encryptionPassword').value };
+		}
+
+		// Form with the current file, the encryption parameters and other fields
+		function buildForm(fields) {
+			const formData = new FormData();
+			const all = Object.assign({ filename: currentFileName }, encryptionParams(), fields);
+			for (const name in all) {
+				formData.append(name, all[name]);
+			}
+			return formData;
+		}
+
 		async function refreshWithEncryption() {
-			if (currentFileName) {
-				await loadFile();
+			if (currentFileName && await loadFile()) {
 				showToast('Data refreshed with encryption options', 'success');
 			}
 		}
 
 	async function loadFile() {
-		if (!currentFileName) return;
+		if (!currentFileName) return false;
 
 		try {
-			currentPage = 0; // Reset pagination
 			document.getElementById('recordsContent').innerHTML = '<div class="text-center py-10"><div class="inline-block animate-spin rounded-full h-12 w-12 border-4 border-blue-200 border-t-blue-600"></div><p class="mt-4 text-sm text-slate-600"><i class="fas fa-cog fa-spin mr-2"></i>Loading records...</p></div>';
 			document.getElementById('recordsSection').classList.remove('hidden');
 
-			const encType = document.getElementById('encryptionType').value;
-			const encPassword = document.getElementById('encryptionPassword').value;
-			
-			let url = '/api/parse?file=' + encodeURIComponent(currentFileName);
-			if (encType !== 'none') {
-				url += '&encryption=' + encType + '&password=' + encodeURIComponent(encPassword);
-			}
-
-			const response = await fetch(url);			if (!response.ok) {
+			const response = await fetch('/api/parse', {
+				method: 'POST',
+				body: buildForm({ file: currentFileName })
+			});
+			if (!response.ok) {
 				throw new Error(await response.text());
 			}
 
 			const data = await response.json();
 			displayData(data);
+			return true;
 		} catch (error) {
-			showToast('Error: ' + error.message);
+			showToast('Error: ' + error.message, 'error');
 			document.getElementById('statsSection').classList.add('hidden');
 			document.getElementById('recordsSection').classList.add('hidden');
+			return false;
 		}
 	}
 
-	document.getElementById('searchInput').addEventListener('input', function(e) {
-		const searchTerm = e.target.value.toLowerCase();
-		const filtered = allRecords.filter(r => r.key.toLowerCase().includes(searchTerm));
-	currentPage = 0; // Reset to first page on search
-	displayRecords(filtered);
-});		function displayData(data) {
+	// Show the records that match the search
+	function applySearch() {
+		const searchTerm = document.getElementById('searchInput').value.toLowerCase();
+		shownRecords = allRecords.filter(r => r.key.toLowerCase().includes(searchTerm));
+		displayRecords();
+	}
+
+	document.getElementById('searchInput').addEventListener('input', function() {
+		currentPage = 0; // Reset to first page on search
+		applySearch();
+	});
+
+		function displayData(data) {
 			const statsGrid = document.getElementById('statsGrid');
+			document.getElementById('corruptedWarning')?.remove(); // From the previous load
 			
 			// Comprovar si la base de dades està corrupta
 			if (data.stats.corrupted) {
@@ -942,7 +1090,7 @@ func indexHandler(c echo.Context) error {
 									<div class="text-sm opacity-90 mt-1">Cannot read data correctly</div>
 								</div>
 							</div>
-							<div class="text-xs bg-red-700 bg-opacity-50 rounded p-3 mb-4 font-mono break-all">${data.stats.error}</div>
+							<div class="text-xs bg-red-700 bg-opacity-50 rounded p-3 mb-4 font-mono break-all">${escapeHtml(data.stats.error)}</div>
 							<div class="text-sm mb-4"><i class="fas fa-hdd mr-2"></i>File size: ${formatBytes(data.stats.file_size)}</div>
 							<div class="flex justify-center">
 								<button onclick="showRecoverModal()" class="px-6 py-3 bg-white text-red-600 font-bold text-lg rounded-lg hover:bg-red-50 transition shadow-md">
@@ -1007,6 +1155,7 @@ func indexHandler(c echo.Context) error {
 			const recordsSection = document.getElementById('recordsSection');
 			if (data.stats.corrupted_count && data.stats.corrupted_count > 0) {
 				const warningDiv = document.createElement('div');
+				warningDiv.id = 'corruptedWarning';
 				warningDiv.className = 'bg-yellow-50 border-l-4 border-yellow-400 p-4 mb-4';
 				warningDiv.innerHTML = ` + "`" + `
 					<div class="flex items-start">
@@ -1018,7 +1167,7 @@ func indexHandler(c echo.Context) error {
 							<div class="mt-2 text-sm text-yellow-700">
 								<p class="mb-2">${data.stats.corrupted_count} record(s) could not be read due to corruption:</p>
 								<div class="font-mono text-xs bg-yellow-100 rounded p-2">
-									${data.stats.corrupted_keys.join(', ')}
+									${escapeHtml(data.stats.corrupted_keys.join(', '))}
 								</div>
 								<p class="mt-2">
 									These records have invalid data format and cannot be accessed. 
@@ -1034,10 +1183,11 @@ func indexHandler(c echo.Context) error {
 				recordsContent.parentNode.insertBefore(warningDiv, recordsContent);
 			}
 			
-			displayRecords(allRecords);
+			applySearch();
 		}
 
-	function displayRecords(records) {
+	function displayRecords() {
+		const records = shownRecords;
 		const content = document.getElementById('recordsContent');
 		
 		if (records.length === 0) {
@@ -1047,6 +1197,7 @@ func indexHandler(c echo.Context) error {
 
 		// Calculate pagination
 		const totalPages = Math.ceil(records.length / pageSize);
+		currentPage = Math.min(currentPage, totalPages - 1); // The last page may have disappeared
 		const start = currentPage * pageSize;
 		const end = Math.min(start + pageSize, records.length);
 		const pageRecords = records.slice(start, end);
@@ -1065,10 +1216,11 @@ func indexHandler(c echo.Context) error {
 				? '<span class="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-green-100 text-green-800 rounded-full"><i class="fas fa-font"></i> Text</span>' 
 				: '<span class="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-orange-100 text-orange-800 rounded-full"><i class="fas fa-file-code"></i> Binary</span>';
 			
-			let displayValue = escapeHtml(record.value);
+			let displayValue = record.value;
 			if (displayValue.length > 100) {
 				displayValue = displayValue.substring(0, 100) + '...';
 			}
+			displayValue = escapeHtml(displayValue);
 
 			html += '<tr class="hover:bg-blue-50 transition">';
 			html += '<td class="px-4 py-2 text-sm font-semibold text-slate-900">' + escapeHtml(record.key) + '</td>';
@@ -1078,7 +1230,7 @@ func indexHandler(c echo.Context) error {
 			html += '<td class="px-4 py-2 text-center">';
 			html += '<div class="flex items-center justify-center gap-2">';
 			html += '<button onclick="editRecord(' + actualIdx + ')" class="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition"><i class="fas fa-edit"></i> Edit</button>';
-			html += '<button onclick="showDeleteModal(\'' + escapeHtml(record.key) + '\')" class="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-lg transition"><i class="fas fa-trash"></i> Delete</button>';
+			html += '<button onclick="showDeleteModal(' + actualIdx + ')" class="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-lg transition"><i class="fas fa-trash"></i> Delete</button>';
 			html += '</div>';
 			html += '</td>';
 			html += '</tr>';
@@ -1134,8 +1286,10 @@ func indexHandler(c echo.Context) error {
 
 	function changePage(page) {
 		currentPage = page;
-		displayRecords(allRecords);
-	}		function showNewDbModal() {
+		displayRecords();
+	}
+
+		function showNewDbModal() {
 			document.getElementById('newDbName').value = '';
 			document.getElementById('newDbModal').classList.remove('hidden');
 		}
@@ -1168,7 +1322,7 @@ func indexHandler(c echo.Context) error {
 				const response = await fetch('/api/create', {
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ name: fullPath })
+					body: JSON.stringify(Object.assign({ name: fullPath }, encryptionParams()))
 				});
 
 				if (!response.ok) {
@@ -1176,38 +1330,43 @@ func indexHandler(c echo.Context) error {
 				}
 
 				currentFileName = fullPath;
+				currentPage = 0;
+				document.getElementById('searchInput').value = '';
 				
 				closeNewDbModal();
 				showToast('Database created successfully!', 'success');
 				await refreshFileList();
 				await loadFile();
 			} catch (error) {
-				showToast('Error creating database: ' + error.message);
+				showToast('Error creating database: ' + error.message, 'error');
 			}
 		}
 
 		function showAddModal() {
 			isAddMode = true;
-			editingIndex = -1;
+			editingRecord = null;
+			editCRLF = false;
 			document.getElementById('modalTitle').textContent = 'Add Record';
 			document.getElementById('modalIcon').className = 'fas fa-plus-circle text-2xl';
 			document.getElementById('editKey').value = '';
 			document.getElementById('editKey').readOnly = false;
 			document.getElementById('editValue').value = '';
-			setEditMode('text');
+			showEditMode('text');
 			document.getElementById('editModal').classList.remove('hidden');
 		}
 
 		function editRecord(idx) {
 			isAddMode = false;
-			editingIndex = idx;
-			const record = allRecords[idx];
+			const record = shownRecords[idx];
+			editingRecord = record;
 			document.getElementById('modalTitle').textContent = 'Edit Record';
 			document.getElementById('modalIcon').className = 'fas fa-edit text-2xl';
 			document.getElementById('editKey').value = record.key;
 			document.getElementById('editKey').readOnly = true;
-			document.getElementById('editValue').value = record.value;
-			setEditMode('text');
+			// Binary values would be damaged if they were edited as text
+			const text = record.is_text ? hexToText(record.hex_value) : null;
+			document.getElementById('editValue').value = text !== null ? text : record.hex_value;
+			showEditMode(text !== null ? 'text' : 'hex');
 			document.getElementById('editModal').classList.remove('hidden');
 		}
 
@@ -1216,60 +1375,94 @@ func indexHandler(c echo.Context) error {
 			document.getElementById('hexError').classList.add('hidden');
 		}
 
-		function setEditMode(mode) {
+		// Highlight the button of the current mode
+		function showEditMode(mode) {
 			editMode = mode;
-			const textBtn = document.getElementById('textModeBtn');
-			const hexBtn = document.getElementById('hexModeBtn');
-			const valueEl = document.getElementById('editValue');
-
-			if (mode === 'text') {
-				textBtn.className = 'px-3 py-1 text-xs font-medium rounded bg-gray-800 text-white';
-				hexBtn.className = 'px-3 py-1 text-xs font-medium rounded bg-gray-200 text-gray-700';
-				if (!isAddMode && editingIndex >= 0) {
-					valueEl.value = allRecords[editingIndex].value;
-				}
-			} else {
-				textBtn.className = 'px-3 py-1 text-xs font-medium rounded bg-gray-200 text-gray-700';
-				hexBtn.className = 'px-3 py-1 text-xs font-medium rounded bg-gray-800 text-white';
-				if (!isAddMode && editingIndex >= 0) {
-					valueEl.value = allRecords[editingIndex].hex_value;
-				}
-			}
+			const active = 'flex-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-white shadow-md transition hover:bg-slate-700';
+			const inactive = 'flex-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-200 text-slate-700 transition hover:bg-slate-300';
+			document.getElementById('textModeBtn').className = mode === 'text' ? active : inactive;
+			document.getElementById('hexModeBtn').className = mode === 'hex' ? active : inactive;
 			document.getElementById('hexError').classList.add('hidden');
 		}
 
+		function showHexError(message) {
+			document.getElementById('hexErrorText').textContent = message;
+			document.getElementById('hexError').classList.remove('hidden');
+		}
+
+		// Change the mode, converting what is being edited
+		function setEditMode(mode) {
+			if (mode === editMode) return;
+			const valueEl = document.getElementById('editValue');
+			const hex = editedHex();
+			if (hex === null) return;
+
+			if (mode === 'hex') {
+				valueEl.value = hex;
+			} else {
+				const text = hexToText(hex);
+				if (text === null) {
+					showHexError('This value cannot be edited as text');
+					return;
+				}
+				valueEl.value = text;
+			}
+			showEditMode(mode);
+		}
+
+		// Value being edited, in hexadecimal, or null if it is not valid
+		function editedHex() {
+			const value = document.getElementById('editValue').value;
+			if (editMode === 'text') {
+				return textToHex(editCRLF ? value.replace(/\n/g, '\r\n') : value);
+			}
+			const hex = value.replace(/\s/g, '');
+			if (!/^([0-9a-fA-F]{2})*$/.test(hex)) {
+				showHexError('Format hexadecimal invàlid');
+				return null;
+			}
+			return hex;
+		}
+
+		function textToHex(text) {
+			return Array.from(new TextEncoder().encode(text), b => b.toString(16).padStart(2, '0')).join('');
+		}
+
+		// Returns null if the text area would not keep the exact content. Also sets
+		// editCRLF, because text areas convert all line endings to \n
+		function hexToText(hex) {
+			const bytes = new Uint8Array(hex.length / 2);
+			for (let i = 0; i < bytes.length; i++) {
+				bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+			}
+			let text;
+			try {
+				text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+			} catch (error) {
+				return null;
+			}
+			const unix = text.replace(/\r\n/g, '\n');
+			const crlf = unix !== text;
+			if (unix.includes('\r') || (crlf && unix.replace(/\n/g, '\r\n') !== text)) {
+				return null; // Mixed line endings
+			}
+			editCRLF = crlf;
+			return unix;
+		}
+
 		async function saveEdit() {
-			const key = document.getElementById('editKey').value.trim();
-			let value = document.getElementById('editValue').value;
-			
-			if (!key) {
+			// The key of an existing record is used as it is
+			const keyHex = isAddMode ? textToHex(document.getElementById('editKey').value.trim()) : editingRecord.key_hex;
+			if (!keyHex) {
 				showToast('Key cannot be empty', 'error');
 				return;
 			}
 
-			if (editMode === 'hex') {
-				const hexPattern = /^[0-9a-fA-F]*$/;
-				if (!hexPattern.test(value.replace(/\s/g, ''))) {
-					document.getElementById('hexErrorText').textContent = 'Format hexadecimal invàlid';
-					document.getElementById('hexError').classList.remove('hidden');
-					return;
-				}
-			}
+			const valueHex = editedHex();
+			if (valueHex === null) return;
 
-			const formData = new FormData();
-			formData.append('filename', currentFileName);
-			formData.append('key', key);
-			formData.append('value', value);
-			formData.append('is_hex', editMode === 'hex' ? 'true' : 'false');
-			
-			// Afegir paràmetres de xifrat
-			const encType = document.getElementById('encryptionType').value;
-			const encPassword = document.getElementById('encryptionPassword').value;
-			if (encType !== 'none') {
-				formData.append('encryption', encType);
-				formData.append('password', encPassword);
-			}
-
+			// Always in hexadecimal, because forms change the line endings of text
+			const formData = buildForm({ key_hex: keyHex, value: valueHex, is_hex: 'true' });
 			const endpoint = isAddMode ? '/api/add' : '/api/update';
 
 			try {
@@ -1283,38 +1476,28 @@ func indexHandler(c echo.Context) error {
 				}
 				
 				closeEditModal();
-				showToast(isAddMode ? 'Record added successfully!' : 'Record updated successfully!');
+				showToast(isAddMode ? 'Record added successfully!' : 'Record updated successfully!', 'success');
 				await loadFile();
 			} catch (error) {
-				showToast('Error saving: ' + error.message);
+				showToast('Error saving: ' + error.message, 'error');
 			}
 		}
 
-		function showDeleteModal(key) {
-			deletingKey = key;
-			document.getElementById('deleteKeyName').textContent = key;
+		function showDeleteModal(idx) {
+			deletingRecord = shownRecords[idx];
+			document.getElementById('deleteKeyName').textContent = deletingRecord.key;
 			document.getElementById('deleteModal').classList.remove('hidden');
 		}
 
 		function closeDeleteModal() {
 			document.getElementById('deleteModal').classList.add('hidden');
-			deletingKey = null;
+			deletingRecord = null;
 		}
 
 		async function confirmDelete() {
-			if (!deletingKey) return;
+			if (!deletingRecord) return;
 
-			const formData = new FormData();
-			formData.append('filename', currentFileName);
-			formData.append('key', deletingKey);
-			
-			// Afegir paràmetres de xifrat
-			const encType = document.getElementById('encryptionType').value;
-			const encPassword = document.getElementById('encryptionPassword').value;
-			if (encType !== 'none') {
-				formData.append('encryption', encType);
-				formData.append('password', encPassword);
-			}
+			const formData = buildForm({ key_hex: deletingRecord.key_hex });
 
 			try {
 				const response = await fetch('/api/delete', {
@@ -1330,7 +1513,7 @@ func indexHandler(c echo.Context) error {
 				showToast('Record deleted successfully!', 'success');
 				await loadFile();
 			} catch (error) {
-				showToast('Error deleting: ' + error.message);
+				showToast('Error deleting: ' + error.message, 'error');
 			}
 		}
 
@@ -1416,19 +1599,7 @@ func indexHandler(c echo.Context) error {
 		let errorCount = 0;
 
 		for (const pair of pairs) {
-			const formData = new FormData();
-			formData.append('filename', currentFileName);
-			formData.append('key', pair.key);
-			formData.append('value', pair.value);
-			formData.append('is_hex', 'false');
-			
-			// Afegir paràmetres de xifrat
-			const encType = document.getElementById('encryptionType').value;
-			const encPassword = document.getElementById('encryptionPassword').value;
-			if (encType !== 'none') {
-				formData.append('encryption', encType);
-				formData.append('password', encPassword);
-			}
+			const formData = buildForm({ key: pair.key, value: pair.value });
 
 			try {
 				const response = await fetch('/api/add', {
@@ -1447,7 +1618,7 @@ func indexHandler(c echo.Context) error {
 		}			closeBulkInsertModal();
 			
 			if (errorCount > 0) {
-				showToast('Inserted ' + successCount + ' records. ' + errorCount + ' errors.', 'success');
+				showToast('Inserted ' + successCount + ' records. ' + errorCount + ' errors.', 'warning');
 			} else {
 				showToast('All ' + successCount + ' inserted successfully!', 'success');
 			}
@@ -1491,10 +1662,7 @@ func indexHandler(c echo.Context) error {
 				const response = await fetch('/api/backup', {
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ 
-						filename: currentFileName,
-						backup_name: backupName
-					})
+					body: JSON.stringify(Object.assign({ filename: currentFileName }, encryptionParams()))
 				});
 
 				if (!response.ok) {
@@ -1515,7 +1683,7 @@ func indexHandler(c echo.Context) error {
 				closeBackupModal();
 				showToast('Backup created and downloaded successfully!', 'success');
 			} catch (error) {
-				showToast('Error creant backup: ' + error.message);
+				showToast('Error creant backup: ' + error.message, 'error');
 			}
 		}
 
@@ -1556,9 +1724,7 @@ func indexHandler(c echo.Context) error {
 			}
 
 			try {
-				const formData = new FormData();
-				formData.append('filename', currentFileName);
-				formData.append('backup_file', file);
+				const formData = buildForm({ backup_file: file });
 
 				const response = await fetch('/api/restore', {
 					method: 'POST',
@@ -1571,10 +1737,10 @@ func indexHandler(c echo.Context) error {
 
 				const result = await response.text();
 				closeRestoreModal();
-				showToast(result);
+				showToast(result, 'success');
 				await loadFile();
 			} catch (error) {
-				showToast('Error restaurant backup: ' + error.message);
+				showToast('Error restaurant backup: ' + error.message, 'error');
 			}
 		}
 
@@ -1585,11 +1751,10 @@ func indexHandler(c echo.Context) error {
 				return;
 			}
 			// Obtenir el directori i nom del fitxer original
-			const parts = currentFileName.split('/');
-			const filename = parts[parts.length - 1].replace('.skv', '');
-			const dir = parts.slice(0, -1).join('/');
+			const nameStart = currentFileName.lastIndexOf('/') + 1;
+			const filename = currentFileName.slice(nameStart).replace(/\.skv$/, '');
 			// Crear la ruta completa al mateix directori
-			const recoveredPath = (dir ? dir + '/' : '') + filename + '_recuperada.skv';
+			const recoveredPath = currentFileName.slice(0, nameStart) + filename + '_recuperada.skv';
 			document.getElementById('recoverName').value = recoveredPath;
 			document.getElementById('recoverModal').classList.remove('hidden');
 		}
@@ -1636,26 +1801,17 @@ func indexHandler(c echo.Context) error {
 				const result = await response.json();
 				closeRecoverModal();
 				
-				// Mostrar resum detallat de la recuperació
-				const summary = 'RESUM DE LA RECUPERACIÓ\n' +
-					'═══════════════════════════\n\n' +
-					'✓ Recovered records: ' + result.recovered_count + '\n' +
-					'⊗ Bytes scanned: ' + result.total_scanned + '\n' +
-					'✓ Arxiu creat: ' + recoverName + '\n\n' +
-					'Recovered database has been created successfully.';
-				
-				showToast(summary, 'success');
-				showToast('Recovery completed: ' + result.recovered_count + ' records recovered', 'success');
+				showToast('Recovery completed: ' + result.recovered_count + ' records recovered\n' + recoverName, 'success');
 				await refreshFileList();
 			} catch (error) {
-				showToast('Error recuperant: ' + error.message);
+				showToast('Error recuperant: ' + error.message, 'error');
 			}
 		}
 
 		// Compact database function
 		async function compactDatabase() {
 			if (!currentFileName) {
-				showToast('Please select a database first');
+				showToast('Please select a database first', 'error');
 				return;
 			}
 
@@ -1664,16 +1820,7 @@ func indexHandler(c echo.Context) error {
 			}
 
 			try {
-				const formData = new FormData();
-				formData.append('filename', currentFileName);
-				
-				// Add encryption params if present
-				const encType = document.getElementById('encryptionType')?.value;
-				const encPass = document.getElementById('encryptionPassword')?.value;
-				if (encType && encType !== 'none' && encPass) {
-					formData.append('encryption', encType);
-					formData.append('password', encPass);
-				}
+				const formData = buildForm({});
 
 				const response = await fetch('/api/compact', {
 					method: 'POST',
@@ -1687,7 +1834,7 @@ func indexHandler(c echo.Context) error {
 				showToast('Database compacted successfully!', 'success');
 				await loadFile();
 			} catch (error) {
-				showToast('Error compacting: ' + error.message);
+				showToast('Error compacting: ' + error.message, 'error');
 			}
 		}
 
@@ -1700,9 +1847,8 @@ func indexHandler(c echo.Context) error {
 		}
 
 		function escapeHtml(text) {
-			const div = document.createElement('div');
-			div.textContent = text;
-			return div.innerHTML;
+			const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+			return String(text).replace(/[&<>"']/g, c => entities[c]);
 		}
 	</script>
 </body>
@@ -1765,23 +1911,23 @@ func listFilesHandler(c echo.Context) error {
 
 // Delete fitxer
 func deleteFileHandler(c echo.Context) error {
-	encodedPath := c.Param("filename")
-	if encodedPath == "" {
-		return c.String(http.StatusBadRequest, "Filename is required")
-	}
-
-	// Decodificar URL encoding
-	filepath, err := url.QueryUnescape(encodedPath)
+	path, err := resolvePath(c.QueryParam("file"))
 	if err != nil {
-		return c.String(http.StatusBadRequest, "Invalid filename encoding: "+err.Error())
+		return c.String(http.StatusBadRequest, err.Error())
 	}
 
-	if !strings.HasSuffix(filepath, ".skv") {
-		return c.String(http.StatusBadRequest, "Only .skv files allowed")
+	conn := dbPool.lock(path)
+	defer conn.mu.Unlock()
+	if err := conn.close(); err != nil {
+		log.Printf("Error closing %s: %v", path, err)
 	}
 
-	if err := os.Remove(filepath); err != nil {
-		return c.String(http.StatusInternalServerError, "Error deleting file: "+err.Error())
+	if err := os.Remove(path); err != nil {
+		return sendError(c, "Error deleting file", err)
+	}
+	// El WAL pot quedar si la base de dades estava danyada
+	if err := os.Remove(path + ".wal"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return sendError(c, "Error deleting WAL file", err)
 	}
 
 	return c.String(http.StatusOK, "File deleted successfully")
@@ -1794,8 +1940,9 @@ func uploadFileHandler(c echo.Context) error {
 		return c.String(http.StatusBadRequest, "Error rebent l'arxiu: "+err.Error())
 	}
 
-	if !strings.HasSuffix(file.Filename, ".skv") {
-		return c.String(http.StatusBadRequest, "Only .skv files allowed")
+	path, err := resolvePath(file.Filename)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
 
 	src, err := file.Open()
@@ -1804,37 +1951,54 @@ func uploadFileHandler(c echo.Context) error {
 	}
 	defer src.Close()
 
-	// Crear directori si no existeix
-	dir := filepath.Dir(file.Filename)
-	if dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return c.String(http.StatusInternalServerError, "Cannot create directory: "+err.Error())
-		}
-	}
+	conn := dbPool.lock(path)
+	defer conn.mu.Unlock()
 
-	filePath := file.Filename
-	dstFile, err := os.Create(filePath)
+	// No sobreescriure mai una base de dades existent, que podria estar oberta
+	dstFile, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if errors.Is(err, fs.ErrExist) {
+		return c.String(http.StatusConflict, "Database already exists")
+	}
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Error creating file: "+err.Error())
+		return sendError(c, "Error creating file", err)
 	}
 
-	if _, err = io.Copy(dstFile, src); err != nil {
-		dstFile.Close()
+	_, err = io.Copy(dstFile, src)
+	if closeErr := dstFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(path)
 		return c.String(http.StatusInternalServerError, "Error copying l'arxiu: "+err.Error())
 	}
-	dstFile.Close()
 
 	return c.String(http.StatusOK, "File uploaded successfully")
 }
 
-func parseFileHandler(c echo.Context) error {
-	filepath := c.QueryParam("file")
-	if filepath == "" {
-		return c.String(http.StatusBadRequest, "Filename is required")
+// corruptedStats retorna les estadístiques d'una base de dades que no es pot llegir
+func corruptedStats(path string, cause error) (map[string]interface{}, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
 	}
+	return map[string]interface{}{
+		"total_records":     0,
+		"active_records":    0,
+		"deleted_records":   0,
+		"file_size":         info.Size(),
+		"efficiency":        0.0,
+		"wasted_percent":    0.0,
+		"average_key_size":  0.0,
+		"average_data_size": 0.0,
+		"corrupted":         true,
+		"error":             cause.Error(),
+	}, nil
+}
 
-	if !strings.HasSuffix(filepath, ".skv") {
-		return c.String(http.StatusBadRequest, "Only .skv files allowed")
+func parseFileHandler(c echo.Context) error {
+	path, err := resolvePath(c.FormValue("file"))
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
 
 	// Obtenir paràmetres de xifrat
@@ -1846,46 +2010,25 @@ func parseFileHandler(c echo.Context) error {
 	// Definir tipus Record
 	type Record struct {
 		Key       string `json:"key"`
+		KeyHex    string `json:"key_hex"` // Clau exacta, encara que no sigui UTF-8
 		Value     string `json:"value"`
 		IsText    bool   `json:"is_text"`
 		HexValue  string `json:"hex_value"`
 		ValueSize int    `json:"value_size"`
 	}
 
-	var response map[string]interface{}
+	var statsMap map[string]interface{}
+	records := []Record{}
 
 	// Utilitzar withDB per gestionar la connexió de forma segura
-	err = withDB(filepath, opts, func(db *skv.SKV) error {
+	err = withDB(path, opts, func(db *skv.SKV) error {
 		// Obtenir estadístiques
 		stats, err := db.Verify()
 		if err != nil {
-			// Si la base de dades està corrupta, intentem obtenir estadístiques parcials
-			fileInfo, statErr := os.Stat(filepath)
-			if statErr != nil {
-				return fmt.Errorf("error verifying file: %v", err)
-			}
-
-			// Retornar estadístiques parcials amb informació de corrupció
-			response = map[string]interface{}{
-				"stats": map[string]interface{}{
-					"total_records":     0,
-					"active_records":    0,
-					"deleted_records":   0,
-					"file_size":         fileInfo.Size(),
-					"efficiency":        0.0,
-					"wasted_percent":    0.0,
-					"average_key_size":  0.0,
-					"average_data_size": 0.0,
-					"corrupted":         true,
-					"error":             err.Error(),
-				},
-				"records": []Record{},
-			}
-			return nil
+			return err
 		}
 
 		// Utilitzar cursor per obtenir registres ordenats per clau
-		records := []Record{}
 		corruptedKeys := []string{}
 
 		cursor := db.NewCursor(nil) // nil per obtenir tots els registres ordenats
@@ -1898,13 +2041,14 @@ func parseFileHandler(c echo.Context) error {
 			}
 			if err != nil {
 				// Skip corrupted records and track them
-				if key != nil {
+				if key, keyErr := cursor.Key(); keyErr == nil {
 					corruptedKeys = append(corruptedKeys, string(key))
 				}
 				continue
 			}
 			records = append(records, Record{
 				Key:       string(key),
+				KeyHex:    hex.EncodeToString(key),
 				Value:     string(value),
 				IsText:    isPrintable(value),
 				HexValue:  hex.EncodeToString(value),
@@ -1913,7 +2057,7 @@ func parseFileHandler(c echo.Context) error {
 		}
 
 		// Add warning if there are corrupted records
-		statsMap := map[string]interface{}{
+		statsMap = map[string]interface{}{
 			"total_records":     stats.TotalRecords,
 			"active_records":    stats.ActiveRecords,
 			"deleted_records":   stats.DeletedRecords,
@@ -1929,79 +2073,91 @@ func parseFileHandler(c echo.Context) error {
 			statsMap["corrupted_count"] = len(corruptedKeys)
 		}
 
-		// Retornar dades en JSON
-		response = map[string]interface{}{
-			"stats":   statsMap,
-			"records": records,
-		}
 		return nil
 	})
 
-	// Si hi ha error obrint la base de dades
 	if err != nil {
-		fileInfo, statErr := os.Stat(filepath)
-		if statErr != nil {
-			return c.String(http.StatusInternalServerError, "Error opening SKV file: "+err.Error())
+		// Una contrasenya incorrecta o un fitxer bloquejat no són una corrupció
+		if isAccessError(err) {
+			return sendError(c, "Error opening SKV file", err)
 		}
-
-		// Retornar estadístiques parcials amb informació de corrupció
-		response = map[string]interface{}{
-			"stats": map[string]interface{}{
-				"total_records":     0,
-				"active_records":    0,
-				"deleted_records":   0,
-				"file_size":         fileInfo.Size(),
-				"efficiency":        0.0,
-				"wasted_percent":    0.0,
-				"average_key_size":  0.0,
-				"average_data_size": 0.0,
-				"corrupted":         true,
-				"error":             err.Error(),
-			},
-			"records": []Record{},
+		records = []Record{}
+		if statsMap, err = corruptedStats(path, err); err != nil {
+			return sendError(c, "Error opening SKV file", err)
 		}
 	}
 
-	return c.JSON(http.StatusOK, response)
+	return c.JSON(http.StatusOK, map[string]interface{}{
+		"stats":   statsMap,
+		"records": records,
+	})
 }
 
-// API per actualitzar un registre
-func updateRecordHandler(c echo.Context) error {
-	filepath := c.FormValue("filename")
-	if filepath == "" {
-		return c.String(http.StatusBadRequest, "Filename is required")
+// recordRequest conté els paràmetres comuns de les operacions amb un registre
+type recordRequest struct {
+	path string
+	key  []byte
+	opts *skv.Options
+}
+
+func getRecordRequest(c echo.Context) (*recordRequest, error) {
+	path, err := resolvePath(c.FormValue("filename"))
+	if err != nil {
+		return nil, err
 	}
 
-	key := c.FormValue("key")
-	value := c.FormValue("value")
-	isHex := c.FormValue("is_hex") == "true"
-
-	if key == "" {
-		return c.String(http.StatusBadRequest, "Key is required")
+	// key_hex permet indicar claus que no són UTF-8 o que tenen salts de línia,
+	// que els formularis modifiquen
+	key := []byte(c.FormValue("key"))
+	if keyHex := c.FormValue("key_hex"); keyHex != "" {
+		if key, err = decodeHex(keyHex); err != nil {
+			return nil, fmt.Errorf("Invalid hex key: %w", err)
+		}
+	}
+	if len(key) == 0 {
+		return nil, errors.New("Key cannot be empty")
 	}
 
 	opts, err := getEncryptionOptions(c)
 	if err != nil {
+		return nil, err
+	}
+	return &recordRequest{path: path, key: key, opts: opts}, nil
+}
+
+func getRecordValue(c echo.Context) ([]byte, error) {
+	value := c.FormValue("value")
+	if c.FormValue("is_hex") != "true" {
+		return []byte(value), nil
+	}
+	data, err := decodeHex(value)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid hex value: %w", err)
+	}
+	return data, nil
+}
+
+// decodeHex descodifica un text hexadecimal, ignorant els espais i salts de línia
+func decodeHex(text string) ([]byte, error) {
+	return hex.DecodeString(strings.Join(strings.Fields(text), ""))
+}
+
+// API per actualitzar un registre
+func updateRecordHandler(c echo.Context) error {
+	req, err := getRecordRequest(c)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
+	}
+	value, err := getRecordValue(c)
+	if err != nil {
 		return c.String(http.StatusBadRequest, err.Error())
 	}
 
-	// Convert value if hex
-	var valueBytes []byte
-	if isHex {
-		valueBytes, err = hex.DecodeString(strings.ReplaceAll(value, " ", ""))
-		if err != nil {
-			return c.String(http.StatusBadRequest, "Invalid hex format: "+err.Error())
-		}
-	} else {
-		valueBytes = []byte(value)
-	}
-
-	err = withDB(filepath, opts, func(db *skv.SKV) error {
-		return db.Update([]byte(key), valueBytes)
+	err = withDB(req.path, req.opts, func(db *skv.SKV) error {
+		return db.Update(req.key, value)
 	})
-
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Error updating record: "+err.Error())
+		return sendError(c, "Error updating record", err)
 	}
 
 	return c.String(http.StatusOK, "Record updated successfully")
@@ -2010,38 +2166,43 @@ func updateRecordHandler(c echo.Context) error {
 // Crear nova base de dades
 func createDbHandler(c echo.Context) error {
 	var req struct {
-		Name string `json:"name"`
+		Name       string `json:"name"`
+		Encryption string `json:"encryption"`
+		Password   string `json:"password"`
 	}
 
 	if err := c.Bind(&req); err != nil {
 		return c.String(http.StatusBadRequest, "Invalid request")
 	}
 
-	if req.Name == "" || !strings.HasSuffix(req.Name, ".skv") {
-		return c.String(http.StatusBadRequest, "Invalid database name")
+	path, err := resolvePath(req.Name)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
-
-	// Crear el path complet
-	filePath := req.Name
-	if !filepath.IsAbs(filePath) {
-		filePath = filepath.Join(baseDir, filePath)
+	opts, err := encryptionOptions(req.Encryption, req.Password)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
 
 	// Crear directori si no existeix
-	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot create directory: "+err.Error())
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return sendError(c, "Cannot create directory", err)
 	}
+
+	conn := dbPool.lock(path)
+	defer conn.mu.Unlock()
 
 	// Comprovar si ja existeix
-	if _, err := os.Stat(filePath); err == nil {
-		return c.String(http.StatusBadRequest, "Database already exists")
+	if _, err := os.Stat(path); err == nil {
+		return c.String(http.StatusConflict, "Database already exists")
 	}
+	// Podria estar oberta si el fitxer s'ha esborrat des de fora
+	conn.close()
 
 	// Crear base de dades buida - SKV crea el fitxer automàticament
-	db, err := skv.OpenWithOptions(filePath, skv.DefaultOptions())
+	db, err := skv.OpenWithOptions(path, opts)
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot create database: "+err.Error())
+		return sendError(c, "Cannot create database", err)
 	}
 
 	if err := db.Close(); err != nil {
@@ -2051,82 +2212,49 @@ func createDbHandler(c echo.Context) error {
 	return c.String(http.StatusOK, "Database created successfully")
 }
 
-// getEncryptionOptions crea les opcions de SKV amb els paràmetres de xifrat del context
+// getEncryptionOptions crea les opcions de SKV amb els paràmetres de xifrat del
+// formulari o de la URL
 func getEncryptionOptions(c echo.Context) (*skv.Options, error) {
+	return encryptionOptions(c.FormValue("encryption"), c.FormValue("password"))
+}
+
+func encryptionOptions(encryption, password string) (*skv.Options, error) {
 	opts := skv.DefaultOptions()
 
-	encryptionType := c.FormValue("encryption")
-	if encryptionType == "" {
-		encryptionType = c.QueryParam("encryption")
+	switch encryption {
+	case "", "none":
+		return opts, nil
+	case "aes":
+		opts.Encryption = skv.EncryptionAES
+	case "simplecipher":
+		opts.Encryption = skv.EncryptionSimpleCipher
+	default:
+		return nil, errors.New("invalid encryption type")
 	}
 
-	encryptionPassword := c.FormValue("password")
-	if encryptionPassword == "" {
-		encryptionPassword = c.QueryParam("password")
+	if password == "" {
+		return nil, errors.New("password is required for encryption")
 	}
-
-	if encryptionType != "" && encryptionType != "none" {
-		if encryptionPassword == "" {
-			return nil, fmt.Errorf("password is required for encryption")
-		}
-
-		switch encryptionType {
-		case "aes":
-			opts.Encryption = skv.EncryptionAES
-			opts.EncryptionPassword = encryptionPassword
-		case "simplecipher":
-			opts.Encryption = skv.EncryptionSimpleCipher
-			opts.EncryptionPassword = encryptionPassword
-		default:
-			return nil, fmt.Errorf("invalid encryption type")
-		}
-	}
-
+	opts.EncryptionPassword = password
 	return opts, nil
 }
 
 // Afegir nou registre
 func addRecordHandler(c echo.Context) error {
-	filepath := c.FormValue("filename")
-	if filepath == "" {
-		return c.String(http.StatusBadRequest, "Filename is required")
+	req, err := getRecordRequest(c)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
-
-	key := c.FormValue("key")
-	valueStr := c.FormValue("value")
-	isHex := c.FormValue("is_hex") == "true"
-
-	if key == "" {
-		return c.String(http.StatusBadRequest, "Key cannot be empty")
-	}
-
-	opts, err := getEncryptionOptions(c)
+	value, err := getRecordValue(c)
 	if err != nil {
 		return c.String(http.StatusBadRequest, err.Error())
 	}
 
-	var value []byte
-	if isHex {
-		value, err = hex.DecodeString(strings.ReplaceAll(valueStr, " ", ""))
-		if err != nil {
-			return c.String(http.StatusBadRequest, "Invalid hex value: "+err.Error())
-		}
-	} else {
-		value = []byte(valueStr)
-	}
-
-	err = withDB(filepath, opts, func(db *skv.SKV) error {
-		// Comprovar si la clau ja existeix
-		_, err := db.Get([]byte(key))
-		if err == nil {
-			return fmt.Errorf("key already exists")
-		}
-
-		return db.Put([]byte(key), value)
+	err = withDB(req.path, req.opts, func(db *skv.SKV) error {
+		return db.Put(req.key, value)
 	})
-
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot add record: "+err.Error())
+		return sendError(c, "Cannot add record", err)
 	}
 
 	return c.String(http.StatusOK, "Record added successfully")
@@ -2134,27 +2262,16 @@ func addRecordHandler(c echo.Context) error {
 
 // Delete registre
 func deleteRecordHandler(c echo.Context) error {
-	filepath := c.FormValue("filename")
-	if filepath == "" {
-		return c.String(http.StatusBadRequest, "Filename is required")
-	}
-
-	key := c.FormValue("key")
-	if key == "" {
-		return c.String(http.StatusBadRequest, "Key cannot be empty")
-	}
-
-	opts, err := getEncryptionOptions(c)
+	req, err := getRecordRequest(c)
 	if err != nil {
 		return c.String(http.StatusBadRequest, err.Error())
 	}
 
-	err = withDB(filepath, opts, func(db *skv.SKV) error {
-		return db.Delete([]byte(key))
+	err = withDB(req.path, req.opts, func(db *skv.SKV) error {
+		return db.Delete(req.key)
 	})
-
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot delete record: "+err.Error())
+		return sendError(c, "Cannot delete record", err)
 	}
 
 	return c.String(http.StatusOK, "Record deleted successfully")
@@ -2162,9 +2279,9 @@ func deleteRecordHandler(c echo.Context) error {
 
 // Compact database handler
 func compactDbHandler(c echo.Context) error {
-	filepath := c.FormValue("filename")
-	if filepath == "" {
-		return c.String(http.StatusBadRequest, "Filename is required")
+	path, err := resolvePath(c.FormValue("filename"))
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
 
 	opts, err := getEncryptionOptions(c)
@@ -2172,12 +2289,12 @@ func compactDbHandler(c echo.Context) error {
 		return c.String(http.StatusBadRequest, err.Error())
 	}
 
-	err = withDB(filepath, opts, func(db *skv.SKV) error {
+	err = withDB(path, opts, func(db *skv.SKV) error {
 		return db.Compact()
 	})
 
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot compact database: "+err.Error())
+		return sendError(c, "Cannot compact database", err)
 	}
 
 	return c.String(http.StatusOK, "Database compacted successfully")
@@ -2194,35 +2311,40 @@ func recoverDbHandler(c echo.Context) error {
 		return c.String(http.StatusBadRequest, "Invalid request")
 	}
 
-	if req.CorruptedFile == "" || req.RecoveredFile == "" {
-		return c.String(http.StatusBadRequest, "Both corrupted_file and recovered_file are required")
+	damaged, err := resolvePath(req.CorruptedFile)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
+	}
+	recovered, err := resolvePath(req.RecoveredFile)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
 
 	// Comprovar que el fitxer corrupte existeix
-	if _, err := os.Stat(req.CorruptedFile); os.IsNotExist(err) {
-		return c.String(http.StatusBadRequest, "Corrupted file does not exist")
+	info, err := os.Stat(damaged)
+	if err != nil {
+		return sendError(c, "Cannot read corrupted file", err)
 	}
 
 	// Comprovar que el fitxer recuperat no existeix
-	if _, err := os.Stat(req.RecoveredFile); err == nil {
-		return c.String(http.StatusBadRequest, "Recovered file already exists")
+	if _, err := os.Stat(recovered); err == nil {
+		return c.String(http.StatusConflict, "Recovered file already exists")
 	}
 
 	// Crear directori de destinació si no existeix
-	dir := filepath.Dir(req.RecoveredFile)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot create directory: "+err.Error())
+	if err := os.MkdirAll(filepath.Dir(recovered), 0755); err != nil {
+		return sendError(c, "Cannot create directory", err)
 	}
 
-	stats, err := skv.RecoverFile(req.CorruptedFile, req.RecoveredFile)
+	// Evitar que el fitxer es modifiqui mentre es llegeix
+	conn := dbPool.lock(damaged)
+	defer conn.mu.Unlock()
+
+	stats, err := skv.RecoverFile(damaged, recovered)
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot recover database: "+err.Error())
+		return sendError(c, "Cannot recover database", err)
 	}
 
-	info, err := os.Stat(req.CorruptedFile)
-	if err != nil {
-		return c.String(http.StatusInternalServerError, err.Error())
-	}
 	return c.JSON(http.StatusOK, map[string]interface{}{
 		"recovered_count": stats.Records,
 		"total_scanned":   info.Size(),
@@ -2233,19 +2355,21 @@ func recoverDbHandler(c echo.Context) error {
 func backupHandler(c echo.Context) error {
 	var req struct {
 		Filename   string `json:"filename"`
-		BackupName string `json:"backup_name"`
+		Encryption string `json:"encryption"`
+		Password   string `json:"password"`
 	}
 
 	if err := c.Bind(&req); err != nil {
 		return c.String(http.StatusBadRequest, "Invalid request")
 	}
 
-	if req.Filename == "" {
-		return c.String(http.StatusBadRequest, "Filename is required")
+	path, err := resolvePath(req.Filename)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
-
-	if req.BackupName == "" {
-		req.BackupName = "backup.json"
+	opts, err := encryptionOptions(req.Encryption, req.Password)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
 
 	// Create temporary file for backup
@@ -2257,11 +2381,11 @@ func backupHandler(c echo.Context) error {
 	tmpFile := filepath.Join(tmpDir, "backup.json")
 
 	// Fer servir el pool: SKV no permet obrir la mateixa BD dues vegades
-	err = withDB(req.Filename, skv.DefaultOptions(), func(db *skv.SKV) error {
+	err = withDB(path, opts, func(db *skv.SKV) error {
 		return db.Backup(tmpFile)
 	})
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot create backup: "+err.Error())
+		return sendError(c, "Cannot create backup", err)
 	}
 
 	// Send file to client
@@ -2270,9 +2394,14 @@ func backupHandler(c echo.Context) error {
 
 // Restore handler
 func restoreHandler(c echo.Context) error {
-	filepath := c.FormValue("filename")
-	if filepath == "" {
-		return c.String(http.StatusBadRequest, "Filename is required")
+	path, err := resolvePath(c.FormValue("filename"))
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
+	}
+
+	opts, err := getEncryptionOptions(c)
+	if err != nil {
+		return c.String(http.StatusBadRequest, err.Error())
 	}
 
 	// Get uploaded file
@@ -2288,22 +2417,23 @@ func restoreHandler(c echo.Context) error {
 	}
 	defer src.Close()
 
-	tmpFile := "/tmp/restore_" + file.Filename
-	dst, err := os.Create(tmpFile)
+	dst, err := os.CreateTemp("", "eskv-restore-*.json")
 	if err != nil {
 		return c.String(http.StatusInternalServerError, "Error creating temporary file: "+err.Error())
 	}
-
-	if _, err = io.Copy(dst, src); err != nil {
-		dst.Close()
-		os.Remove(tmpFile)
-		return c.String(http.StatusInternalServerError, "Error saving file: "+err.Error())
-	}
-	dst.Close()
+	tmpFile := dst.Name()
 	defer os.Remove(tmpFile)
 
+	_, err = io.Copy(dst, src)
+	if closeErr := dst.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return c.String(http.StatusInternalServerError, "Error saving file: "+err.Error())
+	}
+
 	count := 0
-	err = withDB(filepath, skv.DefaultOptions(), func(db *skv.SKV) error {
+	err = withDB(path, opts, func(db *skv.SKV) error {
 		if err := db.Restore(tmpFile); err != nil {
 			return err
 		}
@@ -2311,21 +2441,20 @@ func restoreHandler(c echo.Context) error {
 		return nil
 	})
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot restore backup: "+err.Error())
+		return sendError(c, "Cannot restore backup", err)
 	}
 	return c.String(http.StatusOK, fmt.Sprintf("Backup restaurat correctament! (%d claus)", count))
 }
 
 // Funcions auxiliars
+
+// isPrintable indica si les dades es poden mostrar i editar com a text
 func isPrintable(data []byte) bool {
-	if len(data) == 0 {
-		return true
+	if !utf8.Valid(data) {
+		return false
 	}
-	for _, b := range data {
-		if b < 32 && b != '\n' && b != '\r' && b != '\t' {
-			return false
-		}
-		if b > 126 {
+	for _, r := range string(data) {
+		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
 			return false
 		}
 	}
@@ -2345,28 +2474,58 @@ func formatBytes(bytes int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }
 
-// Heartbeat handler
+// Heartbeat handler: una pàgina continua oberta
 func heartbeatHandler(c echo.Context) error {
-	heartbeatMutex.Lock()
-	lastHeartbeat = time.Now()
-	heartbeatMutex.Unlock()
+	clients.alive(c.QueryParam("id"), time.Now())
 	return c.NoContent(http.StatusOK)
 }
 
-func main() {
-	// Crear una nova instància d'Echo
+// Bye handler: s'ha tancat una pàgina
+func byeHandler(c echo.Context) error {
+	clients.closed(c.QueryParam("id"), time.Now())
+	return c.NoContent(http.StatusOK)
+}
+
+// localHostOnly rebutja les peticions dirigides a un altre nom de host, que una
+// web maliciosa podria fer apuntar a aquesta màquina (DNS rebinding)
+func localHostOnly(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		host := c.Request().Host
+		if name, _, err := net.SplitHostPort(host); err == nil {
+			host = name
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if host != "localhost" && !ip.IsLoopback() {
+			return c.String(http.StatusForbidden, "Forbidden host")
+		}
+		return next(c)
+	}
+}
+
+func newServer() *echo.Echo {
 	e := echo.New()
+	e.HideBanner = true
 
 	// Middleware
-	e.Use(middleware.Logger())
+	e.Use(middleware.LoggerWithConfig(middleware.LoggerConfig{
+		// Sense els paràmetres de la URL, que poden contenir la contrasenya
+		Format: "${time_rfc3339} ${status} ${method} ${path} ${latency_human} ${error}\n",
+		Skipper: func(c echo.Context) bool {
+			return c.Path() == "/api/heartbeat"
+		},
+	}))
 	e.Use(middleware.Recover())
+	e.Use(localHostOnly)
+	// Altres webs obertes al navegador no poden modificar les bases de dades
+	e.Use(echo.WrapMiddleware(http.NewCrossOriginProtection().Handler))
 
 	// Rutes
 	e.GET("/", indexHandler)
 	e.GET("/api/files", listFilesHandler)
-	e.DELETE("/api/files/:filename", deleteFileHandler)
+	e.DELETE("/api/files", deleteFileHandler)
 	e.POST("/api/upload", uploadFileHandler)
 	e.GET("/api/parse", parseFileHandler)
+	e.POST("/api/parse", parseFileHandler)
 	e.POST("/api/create", createDbHandler)
 	e.POST("/api/add", addRecordHandler)
 	e.POST("/api/update", updateRecordHandler)
@@ -2376,95 +2535,65 @@ func main() {
 	e.POST("/api/backup", backupHandler)
 	e.POST("/api/restore", restoreHandler)
 	e.POST("/api/heartbeat", heartbeatHandler)
+	e.POST("/api/bye", byeHandler)
+	return e
+}
 
-	// Initialize heartbeat
-	heartbeatMutex.Lock()
-	lastHeartbeat = time.Now()
-	heartbeatMutex.Unlock()
+func main() {
+	e := newServer()
 
-	// Monitor heartbeat in background
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Obrir el port abans que el navegador, per si ja està ocupat
+	listener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatal("Error del servidor: ", err)
+	}
+	e.Listener = listener
 
-	// Cleanup idle connections periodically
-	go func() {
-		ticker := time.NewTicker(1 * time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				cleanupIdleConnections()
-			}
-		}
-	}()
-
-	go func() {
-		ticker := time.NewTicker(1 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				heartbeatMutex.RLock()
-				elapsed := time.Since(lastHeartbeat)
-				heartbeatMutex.RUnlock()
-
-				if elapsed > 5*time.Second {
-					log.Println("Navegador tancat. Tancant servidor...")
-					cancel()
-					go func() {
-						time.Sleep(100 * time.Millisecond)
-						if err := e.Shutdown(context.Background()); err != nil {
-							log.Printf("Error tancant servidor: %v", err)
-						}
-					}()
-					return
-				}
-			}
-		}
-	}()
-
-	// Iniciar el navegador en una goroutine
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		fmt.Printf("Obrint navegador a: %s\n", serverURL)
-		if err := openBrowser(serverURL); err != nil {
-			log.Printf("Error opening el navegador: %v", err)
-		}
-	}()
-
-	// Iniciar el servidor HTTP amb Echo
-	fmt.Printf("🚀 Servidor escoltant a %s\n", port)
-
-	// Setup graceful shutdown
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 
+	serverErr := make(chan error, 1)
 	go func() {
-		if err := e.Start(port); err != nil && err != http.ErrServerClosed {
-			log.Fatal("Error del servidor: ", err)
-		}
+		serverErr <- e.Start(listenAddr)
 	}()
+	fmt.Printf("🚀 Servidor escoltant a %s\n", listenAddr)
 
-	select {
-	case <-quit:
-		log.Println("Rebut senyal d'interrupció...")
-	case <-ctx.Done():
-		log.Println("Tancant per inactivitat del navegador...")
+	fmt.Printf("Obrint navegador a: %s\n", serverURL)
+	if err := openBrowser(serverURL); err != nil {
+		log.Printf("Error opening el navegador: %v", err)
 	}
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 1*time.Second)
-	defer shutdownCancel()
+	cleanup := time.NewTicker(1 * time.Minute)
+	defer cleanup.Stop()
+	monitor := time.NewTicker(1 * time.Second)
+	defer monitor.Stop()
 
-	// Tancar totes les connexions de BD abans de tancar el servidor
-	log.Println("Tancant connexions de bases de dades...")
-	closeAllConnections()
+loop:
+	for {
+		select {
+		case <-quit:
+			log.Println("Rebut senyal d'interrupció...")
+			break loop
+		case err := <-serverErr:
+			log.Printf("Error del servidor: %v", err)
+			break loop
+		case now := <-cleanup.C:
+			dbPool.closeIdle(now)
+		case now := <-monitor.C:
+			if clients.allClosed(now) {
+				log.Println("Navegador tancat. Tancant servidor...")
+				break loop
+			}
+		}
+	}
 
-	if err := e.Shutdown(shutdownCtx); err != nil {
+	// Primer s'atura el servidor, perquè cap petició trobi la seva BD tancada
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := e.Shutdown(ctx); err != nil {
 		log.Printf("Error durant el tancament: %v\n", err)
 	}
+	log.Println("Tancant connexions de bases de dades...")
+	dbPool.closeAll()
 	log.Println("Servidor tancat correctament")
 }

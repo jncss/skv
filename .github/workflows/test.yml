@@ -46,5 +46,5 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: ${{ matrix.dir }}/go.mod
-      - run: go vet . && go build -o /dev/null .
+      - run: go vet . && go build -o /dev/null . && go test .
         working-directory: ${{ matrix.dir }}
