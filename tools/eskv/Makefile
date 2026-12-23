@@ -12,7 +12,7 @@ help:
 	@echo "Targets disponibles:"
 	@echo "  make build    - Compila l'aplicació"
 	@echo "  make run      - Executa l'aplicació"
-	@echo "  make clean    - Esborra els binaris i fitxers temporals"
+	@echo "  make clean    - Esborra els binaris"
 	@echo "  make install  - Instal·la les dependències"
 	@echo "  make test     - Executa els tests"
 	@echo "  make dev      - Compila i executa en mode desenvolupament"
@@ -34,11 +34,10 @@ dev: build
 	@echo "🚀 Executant $(BINARY_NAME)..."
 	./$(BINARY_NAME)
 
-# Esborrar binaris i fitxers temporals
+# Esborrar els binaris (mai les bases de dades)
 clean:
 	@echo "🧹 Netejant fitxers..."
 	rm -f $(BINARY_NAME)
-	rm -f *.skv *.wal
 	@echo "✅ Neteja completada"
 
 # Instal·lar dependències
