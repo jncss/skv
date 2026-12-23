@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `Compact` allocated 32 KB of memory for every record, however small. The file format does not change
+
 ## [0.9.4] - 2026-12-23
 
 ### Fixed

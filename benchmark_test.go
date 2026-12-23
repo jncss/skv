@@ -231,3 +231,26 @@ func TestPerformanceComparison(t *testing.T) {
 	t.Logf("  Without WAL: %.0f ops/sec", opsWithoutWAL)
 	t.Logf("  WAL Overhead: %.1f%%", overhead)
 }
+
+func BenchmarkCompactSmallRecords(b *testing.B) {
+	db, err := Open(filepath.Join(b.TempDir(), "bench.skv"))
+	if err != nil {
+		b.Fatalf("Failed to open database: %v", err)
+	}
+	defer db.Close()
+	items := make(map[string]string)
+	for i := 0; i < 20000; i++ {
+		items[fmt.Sprintf("key_%d", i)] = "a small value"
+	}
+	if err := db.PutBatchString(items); err != nil {
+		b.Fatalf("PutBatch failed: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := db.Compact(); err != nil {
+			b.Fatalf("Compact failed: %v", err)
+		}
+	}
+}
