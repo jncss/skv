@@ -188,24 +188,12 @@ This provides **best-effort recovery** up to the last valid operation.
 
 ### Optimization Strategies
 
-#### 1. Batch Operations (Future)
-
-For multiple operations, batching can reduce overhead:
-
-```go
-// Future feature (not yet implemented)
-db.BeginBatch()
-db.Put([]byte("key1"), []byte("value1"))
-db.Put([]byte("key2"), []byte("value2"))
-db.Put([]byte("key3"), []byte("value3"))
-```
-
-#### 2. Use PutBatch for Bulk Imports
+#### 1. Use PutBatch for Bulk Imports
 
 `PutBatch` and transactions sync to disk once for all their records, so they are much faster
 than individual writes. Each call is atomic.
 
-#### 3. Use Update Instead of Put+Delete
+#### 2. Use Update Instead of Put+Delete
 
 `Update()` uses a single WAL transaction instead of two:
 
@@ -217,15 +205,6 @@ db.Put([]byte("key"), []byte("new value"))
 // More efficient (1 WAL transaction)
 db.Update([]byte("key"), []byte("new value"))
 ```
-
-### Typical Performance
-
-Benchmark results with 100-byte values on modern SSD:
-- **With WAL**: ~200 ops/sec for writes (Put/Delete)
-- **Without WAL**: ~700-750 ops/sec for writes (3.7x faster)
-- **Reads**: ~732,000 ops/sec (unaffected by WAL)
-
-WAL overhead is **~73%** on writes due to 3 fsync operations per write (WAL write, WAL commit, WAL truncate). However, it provides crucial durability guarantees. For bulk imports where you can re-run the operation if it fails, temporarily disable WAL to achieve 3-7x faster writes.
 
 ## Advanced Topics
 
@@ -271,20 +250,6 @@ if err != nil {
 If WAL recovery fails, the main database file remains unchanged.
 
 ### Maintenance
-
-#### Checking WAL Size
-
-```go
-size, err := db.wal.Size()
-if err != nil {
-    log.Printf("Error getting WAL size: %v", err)
-}
-
-// WAL should typically be just the header (6 bytes) when idle
-if size > 6 {
-    log.Printf("Warning: WAL has uncommitted data (%d bytes)", size-6)
-}
-```
 
 #### Manual Cleanup
 
