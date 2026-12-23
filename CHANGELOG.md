@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-23
+
 ### Fixed
 - `Open` allocated 64 KB of memory for every record, however small. Files with many small records open faster. The file format does not change
 
