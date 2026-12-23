@@ -776,7 +776,7 @@ func (s *SKV) readRecord(readData bool, skipEncryption bool) (recordType byte, k
 			// Stream data through hasher in chunks without keeping in memory
 			const chunkSize = 64 * 1024
 			remaining := dataSize
-			chunk := make([]byte, chunkSize)
+			chunk := make([]byte, min(dataSize, chunkSize))
 
 			for remaining > 0 {
 				toRead := remaining

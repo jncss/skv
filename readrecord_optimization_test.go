@@ -2,7 +2,12 @@ package skv
 
 import (
 	"bytes"
+	"fmt"
+	"io"
+	"math/rand"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -211,5 +216,84 @@ func TestReadRecordOptimizationCRCVerification(t *testing.T) {
 	// Verify it's a CRC error (should contain "CRC mismatch" somewhere)
 	if !strings.Contains(err.Error(), "CRC mismatch") {
 		t.Errorf("Expected CRC mismatch error, got: %v", err)
+	}
+}
+
+// TestOpenMemory checks that the memory allocated by Open depends on the size of
+// the records. Until v0.9.3 it was at least 64 KB for each one.
+func TestOpenMemory(t *testing.T) {
+	const count = 2000
+	path := filepath.Join(t.TempDir(), "small.skv")
+	db := mustOpen(t, path, nil)
+	items := make(map[string]string)
+	for i := 0; i < count; i++ {
+		items[fmt.Sprint("key", i)] = "a small value"
+	}
+	must(t, db.PutBatchString(items))
+	must(t, db.Close())
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	db = mustOpen(t, path, nil)
+	runtime.ReadMemStats(&after)
+	if db.Count() != count {
+		t.Errorf("%d keys", db.Count())
+	}
+	if perRecord := (after.TotalAlloc - before.TotalAlloc) / count; perRecord > 4096 {
+		t.Errorf("%d bytes allocated for each record", perRecord)
+	}
+}
+
+// TestReadRecordSizes reads records whose size is around the size of the blocks
+// used to check the CRC, and checks that damaged data is detected
+func TestReadRecordSizes(t *testing.T) {
+	const block = 64 * 1024
+	s := &SKV{encryptor: &noEncryption{}, logger: NullLogger()}
+	for _, size := range []int{0, 1, 2, 254, 255, 256, 257, block - 1, block, block + 1, 2*block - 1, 2 * block, 2*block + 1, 5*block + 7} {
+		data := make([]byte, size)
+		rand.New(rand.NewSource(int64(size))).Read(data)
+		record, err := s.encodeRecord([]byte("key"), data)
+		must(t, err)
+		var buf bytes.Buffer
+		must(t, record.writeTo(&buf))
+		content := append(buf.Bytes(), "next"...)
+
+		read := func() error {
+			t.Helper()
+			path := filepath.Join(t.TempDir(), "record")
+			must(t, os.WriteFile(path, content, 0644))
+			file, err := os.Open(path)
+			must(t, err)
+			defer file.Close()
+			s.file = file
+			_, key, _, recordSize, err := s.readRecord(false, false)
+			if err != nil {
+				return err
+			}
+			position, err := file.Seek(0, io.SeekCurrent)
+			must(t, err)
+			if string(key) != "key" || recordSize != record.size || position != int64(record.size) {
+				t.Errorf("%d bytes: key %q, size %d, position %d, expected size %d", size, key, recordSize, position, record.size)
+			}
+			return nil
+		}
+		if err := read(); err != nil {
+			t.Errorf("%d bytes: %v", size, err)
+		}
+		for _, i := range []int{0, size / 2, block - 1, block, size - 1} {
+			if i < 0 || i >= size {
+				continue
+			}
+			position := len(record.head) + i
+			content[position] ^= 1
+			if err := read(); err == nil || !strings.Contains(err.Error(), "CRC mismatch") {
+				t.Errorf("%d bytes, damaged at %d: %v", size, i, err)
+			}
+			content[position] ^= 1
+		}
+		content = content[:record.size-1]
+		if read() == nil {
+			t.Errorf("%d bytes: incomplete record not detected", size)
+		}
 	}
 }
