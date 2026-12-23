@@ -472,6 +472,7 @@ func modelOptions() map[string]*Options {
 		"snappy":     {Compression: CompressionSnappy},
 		"lz4":        {Compression: CompressionLZ4},
 		"aes":        aesOptions(),
+		"simple":     {Encryption: EncryptionSimpleCipher, EncryptionPassword: "x"},
 		"aes+snappy": {Compression: CompressionSnappy, Encryption: EncryptionAES, EncryptionPassword: "x"},
 	}
 }

@@ -20,7 +20,7 @@ func main() {
 	}
 	defer db.Close()
 
-	fmt.Println("=== Basic CRUD Operations ===\n")
+	fmt.Print("=== Basic CRUD Operations ===\n\n")
 
 	// --- PUT: Add new key-value pairs ---
 	// PutString is convenient for string data
@@ -44,7 +44,7 @@ func main() {
 	fmt.Println("✓ Created key 'age' = 25")
 
 	// --- GET: Retrieve values ---
-	fmt.Println("\n=== Reading Values ===\n")
+	fmt.Print("\n=== Reading Values ===\n\n")
 
 	username, err := db.GetString("username")
 	if err != nil {
@@ -59,7 +59,7 @@ func main() {
 	fmt.Printf("email: %s\n", email)
 
 	// --- UPDATE: Modify existing values ---
-	fmt.Println("\n=== Updating Values ===\n")
+	fmt.Print("\n=== Updating Values ===\n\n")
 
 	err = db.UpdateString("username", "alice_smith")
 	if err != nil {
@@ -71,7 +71,7 @@ func main() {
 	fmt.Printf("New username: %s\n", updatedUsername)
 
 	// --- EXISTS: Check if key exists ---
-	fmt.Println("\n=== Checking Key Existence ===\n")
+	fmt.Print("\n=== Checking Key Existence ===\n\n")
 
 	if db.HasString("username") {
 		fmt.Println("✓ Key 'username' exists")
@@ -82,19 +82,19 @@ func main() {
 	}
 
 	// --- GET WITH DEFAULT: Safe retrieval ---
-	fmt.Println("\n=== Get with Default Value ===\n")
+	fmt.Print("\n=== Get with Default Value ===\n\n")
 
 	theme := db.GetOrDefaultString("theme", "dark")
 	fmt.Printf("Theme (with default): %s\n", theme)
 
 	// --- COUNT: Number of keys ---
-	fmt.Println("\n=== Database Statistics ===\n")
+	fmt.Print("\n=== Database Statistics ===\n\n")
 
 	count := db.Count()
 	fmt.Printf("Total keys in database: %d\n", count)
 
 	// --- DELETE: Remove a key ---
-	fmt.Println("\n=== Deleting Keys ===\n")
+	fmt.Print("\n=== Deleting Keys ===\n\n")
 
 	err = db.DeleteString("age")
 	if err != nil {
@@ -110,7 +110,7 @@ func main() {
 	fmt.Printf("\nFinal key count: %d\n", db.Count())
 
 	// --- ERROR HANDLING ---
-	fmt.Println("\n=== Error Handling Examples ===\n")
+	fmt.Print("\n=== Error Handling Examples ===\n\n")
 
 	// Trying to Put a key that already exists
 	err = db.PutString("username", "bob")

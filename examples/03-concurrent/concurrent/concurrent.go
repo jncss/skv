@@ -19,12 +19,12 @@ func main() {
 	}
 	defer db.Close()
 
-	fmt.Println("=== Concurrent Operations ===\n")
+	fmt.Print("=== Concurrent Operations ===\n\n")
 	fmt.Println("SKV is thread-safe - all operations are protected by mutex locks")
-	fmt.Println("Multiple goroutines can safely access the same database\n")
+	fmt.Print("Multiple goroutines can safely access the same database\n\n")
 
 	// --- Example 1: Concurrent Writes ---
-	fmt.Println("1. Concurrent Writes (10 goroutines, 10 writes each):\n")
+	fmt.Print("1. Concurrent Writes (10 goroutines, 10 writes each):\n\n")
 
 	var wg sync.WaitGroup
 	numGoroutines := 10
@@ -64,7 +64,7 @@ func main() {
 	fmt.Printf("  Keys in DB: %d\n", db.Count())
 
 	// --- Example 2: Concurrent Reads ---
-	fmt.Println("\n2. Concurrent Reads (10 goroutines reading):\n")
+	fmt.Print("\n2. Concurrent Reads (10 goroutines reading):\n\n")
 
 	numReaders := 10
 	readsPerGoroutine := 50
@@ -106,7 +106,7 @@ func main() {
 	fmt.Printf("  Rate: %.0f ops/sec\n", float64(totalReads)/duration.Seconds())
 
 	// --- Example 3: Mixed Operations ---
-	fmt.Println("\n3. Mixed Operations (reads, writes, updates, deletes):\n")
+	fmt.Print("\n3. Mixed Operations (reads, writes, updates, deletes):\n\n")
 
 	numWorkers := 5
 	operationsPerWorker := 20
@@ -169,7 +169,7 @@ func main() {
 	fmt.Printf("  Final key count: %d\n", db.Count())
 
 	// --- Example 4: Concurrent Batch Operations ---
-	fmt.Println("\n4. Concurrent Batch Operations:\n")
+	fmt.Print("\n4. Concurrent Batch Operations:\n\n")
 
 	numBatchWorkers := 5
 

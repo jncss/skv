@@ -10,7 +10,8 @@ import (
 // Cursor represents an iterator for traversing records in order
 type Cursor struct {
 	skv       *SKV
-	keys      []string // Sorted keys
+	keys      []string // Primary keys, in the order of the cursor
+	secondary []string // Secondary key of each element (index cursors only)
 	current   int      // Current position
 	indexName string   // Index name (empty for primary key cursor)
 	fromKey   string   // Start key (inclusive, empty for beginning)
@@ -109,13 +110,16 @@ func (s *SKV) NewIndexCursor(indexName string, opts *CursorOptions) (*Cursor, er
 
 	// Extract primary keys in sorted order
 	keys := make([]string, len(pairs))
+	secondary := make([]string, len(pairs))
 	for i, pair := range pairs {
 		keys[i] = pair.primary
+		secondary[i] = pair.secondary
 	}
 
 	cursor := &Cursor{
 		skv:       s,
 		keys:      keys,
+		secondary: secondary,
 		current:   -1,
 		indexName: indexName,
 		reverse:   opts.Reverse,
@@ -163,27 +167,20 @@ func (c *Cursor) Next() (key []byte, value []byte, err error) {
 		}
 		c.current--
 		if c.current < 0 {
+			c.current = -2 // Not -1, which would start again
 			return nil, nil, io.EOF
 		}
 	} else {
 		c.current++
 		if c.current >= len(c.keys) {
+			c.current = len(c.keys)
 			return nil, nil, io.EOF
 		}
 	}
 
 	currentKey := c.keys[c.current]
 
-	// Get value
-	var data []byte
-	if c.indexName == "" {
-		// Primary key cursor
-		data, err = c.skv.Get([]byte(currentKey))
-	} else {
-		// Index cursor - currentKey is already a primary key
-		data, err = c.skv.Get([]byte(currentKey))
-	}
-
+	data, err := c.skv.Get([]byte(currentKey))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -193,17 +190,22 @@ func (c *Cursor) Next() (key []byte, value []byte, err error) {
 
 // Seek positions the cursor at the first key >= the given key
 // For reverse cursors, positions at first key <= the given key
+// In index cursors, key is a secondary key
 func (c *Cursor) Seek(key []byte) error {
 	if c.closed {
 		return fmt.Errorf("cursor is closed")
 	}
 
 	searchKey := string(key)
+	keys := c.keys
+	if c.indexName != "" {
+		keys = c.secondary
+	}
 
 	if c.reverse {
 		// Find last key <= searchKey
-		for i := len(c.keys) - 1; i >= 0; i-- {
-			if c.keys[i] <= searchKey {
+		for i := len(keys) - 1; i >= 0; i-- {
+			if keys[i] <= searchKey {
 				c.current = i + 1 // Will be decremented by Next()
 				return nil
 			}
@@ -212,7 +214,7 @@ func (c *Cursor) Seek(key []byte) error {
 		c.current = 0 // Will immediately return EOF
 	} else {
 		// Find first key >= searchKey
-		for i, k := range c.keys {
+		for i, k := range keys {
 			if k >= searchKey {
 				c.current = i - 1 // Will be incremented by Next()
 				return nil
@@ -248,19 +250,7 @@ func (c *Cursor) Value() ([]byte, error) {
 		return nil, fmt.Errorf("cursor not positioned")
 	}
 
-	currentKey := c.keys[c.current]
-
-	var data []byte
-	var err error
-	if c.indexName == "" {
-		// Primary key cursor
-		data, err = c.skv.Get([]byte(currentKey))
-	} else {
-		// Index cursor - get by secondary key
-		data, err = c.skv.GetByIndex(c.indexName, []byte(currentKey))
-	}
-
-	return data, err
+	return c.skv.Get([]byte(c.keys[c.current]))
 }
 
 // Count returns the total number of keys in the cursor range
@@ -277,6 +267,7 @@ func (c *Cursor) Reset() {
 func (c *Cursor) Close() {
 	c.closed = true
 	c.keys = nil
+	c.secondary = nil
 }
 
 // ForEachCursor iterates over all key-value pairs using the cursor
@@ -301,39 +292,32 @@ func (c *Cursor) ForEach(fn func(key, value []byte) bool) error {
 
 // PrefixCursor creates a cursor that only returns keys with the given prefix
 func (s *SKV) PrefixCursor(prefix []byte, reverse bool) *Cursor {
-	prefixStr := string(prefix)
+	c := s.NewCursor(&CursorOptions{From: prefix, Reverse: reverse})
+	c.keepPrefix(c.keys, string(prefix))
+	return c
+}
 
-	// Calculate the end of the prefix range
-	// e.g., "user:" -> "user;" (next character after ':')
-	toKey := prefixStr
-	if len(toKey) > 0 {
-		lastChar := toKey[len(toKey)-1]
-		toKey = toKey[:len(toKey)-1] + string(lastChar+1)
+// keepPrefix removes the elements after the last one that has the prefix. The
+// elements must be sorted by sortedBy and start at the prefix
+func (c *Cursor) keepPrefix(sortedBy []string, prefix string) {
+	end := 0
+	for end < len(sortedBy) && strings.HasPrefix(sortedBy[end], prefix) {
+		end++
 	}
-
-	return s.NewCursor(&CursorOptions{
-		From:    []byte(prefixStr),
-		To:      []byte(toKey),
-		Reverse: reverse,
-	})
+	c.keys = c.keys[:end]
+	if c.secondary != nil {
+		c.secondary = c.secondary[:end]
+	}
 }
 
 // PrefixIndexCursor creates a cursor for an index with the given prefix
 func (s *SKV) PrefixIndexCursor(indexName string, prefix []byte, reverse bool) (*Cursor, error) {
-	prefixStr := string(prefix)
-
-	// Calculate the end of the prefix range
-	toKey := prefixStr
-	if len(toKey) > 0 {
-		lastChar := toKey[len(toKey)-1]
-		toKey = toKey[:len(toKey)-1] + string(lastChar+1)
+	c, err := s.NewIndexCursor(indexName, &CursorOptions{From: prefix, Reverse: reverse})
+	if err != nil {
+		return nil, err
 	}
-
-	return s.NewIndexCursor(indexName, &CursorOptions{
-		From:    []byte(prefixStr),
-		To:      []byte(toKey),
-		Reverse: reverse,
-	})
+	c.keepPrefix(c.secondary, string(prefix))
+	return c, nil
 }
 
 // AllCursor creates a cursor that iterates over all records

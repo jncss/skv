@@ -2,6 +2,7 @@ package skv
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -71,7 +72,7 @@ func TestBackupEncryptionPreservation(t *testing.T) {
 	if record.Key == "api_key" {
 		t.Error("Key in backup is plaintext - should be encrypted!")
 	}
-	if len(record.Key) < 10 {
+	if len(record.KeyB64) < 10 && len(record.Key) < 10 {
 		t.Error("Encrypted key seems too short")
 	}
 
@@ -156,7 +157,7 @@ func TestBackupRestoreEncrypted(t *testing.T) {
 	db2.Close()
 }
 
-// TestBackupRestoreWrongPassword verifies that wrong password corrupts data
+// TestBackupRestoreWrongPassword verifies that a wrong password is detected
 func TestBackupRestoreWrongPassword(t *testing.T) {
 	dbFile1 := "test_backup_wrong1.skv"
 	dbFile2 := "test_backup_wrong2.skv"
@@ -196,21 +197,13 @@ func TestBackupRestoreWrongPassword(t *testing.T) {
 		t.Fatalf("Failed to open db2: %v", err)
 	}
 
-	// Restore will succeed (it just writes encrypted bytes)
-	if err := db2.Restore(backupFile); err != nil {
-		t.Fatalf("Restore failed: %v", err)
+	if err := db2.Restore(backupFile); !errors.Is(err, ErrWrongPassword) {
+		t.Errorf("Expected ErrWrongPassword, got %v", err)
 	}
-
-	// But trying to read will fail or return garbage
-	value, err := db2.Get([]byte("key"))
-
-	// The data will be corrupted because we're trying to decrypt
-	// data encrypted with password-A using password-B
-	if err == nil && string(value) == "value" {
-		t.Error("Data should be corrupted with wrong password, but it's correct!")
+	if db2.Count() != 0 {
+		t.Errorf("Restore stored %d keys", db2.Count())
 	}
 
 	db2.Close()
 
-	t.Log("Confirmed: wrong password results in corrupted/unreadable data")
 }

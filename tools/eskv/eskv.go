@@ -2214,172 +2214,19 @@ func recoverDbHandler(c echo.Context) error {
 		return c.String(http.StatusInternalServerError, "Cannot create directory: "+err.Error())
 	}
 
-	// Llegir el fitxer corrupte
-	corruptedData, err := os.ReadFile(req.CorruptedFile)
+	stats, err := skv.RecoverFile(req.CorruptedFile, req.RecoveredFile)
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot read corrupted file: "+err.Error())
+		return c.String(http.StatusInternalServerError, "Cannot recover database: "+err.Error())
 	}
 
-	// Crear la base de dades recuperada
-	recoveredDb, err := skv.OpenWithOptions(req.RecoveredFile, skv.DefaultOptions())
+	info, err := os.Stat(req.CorruptedFile)
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot create recovered database: "+err.Error())
+		return c.String(http.StatusInternalServerError, err.Error())
 	}
-	defer recoveredDb.Close()
-
-	// Escanejar byte a byte per trobar registres vàlids
-	recoveredCount := 0
-	position := int64(0)
-	fileSize := int64(len(corruptedData))
-
-	// Saltar header si existeix
-	if fileSize >= 6 && string(corruptedData[0:3]) == "SKV" {
-		position = 6
-	}
-
-	// Escanejar per registres vàlids
-	for position < fileSize {
-		typeByte := corruptedData[position]
-		baseType := typeByte & 0x0F
-
-		// Comprovar si és un type byte vàlid
-		if baseType != 0x01 && baseType != 0x02 && baseType != 0x04 && baseType != 0x08 {
-			position++
-			continue
-		}
-
-		// Intentar parsejar el registre
-		record, recordSize, err := tryParseRecord(corruptedData, position, fileSize)
-		if err != nil {
-			position++
-			continue
-		}
-
-		// Si el registre està eliminat, saltar-lo
-		if record.deleted {
-			position += recordSize
-			continue
-		}
-
-		// Guardar el registre recuperat
-		err = recoveredDb.Put(record.key, record.data)
-		if err != nil {
-			// Si la clau existeix, intentar actualitzar
-			err = recoveredDb.Update(record.key, record.data)
-			if err != nil {
-				// Saltar aquest registre si no es pot guardar
-				position += recordSize
-				continue
-			}
-		}
-
-		recoveredCount++
-		position += recordSize
-	}
-
 	return c.JSON(http.StatusOK, map[string]interface{}{
-		"recovered_count": recoveredCount,
-		"total_scanned":   fileSize,
+		"recovered_count": stats.Records,
+		"total_scanned":   info.Size(),
 	})
-}
-
-// Estructura per emmagatzemar informació del registre recuperat
-type recordInfo struct {
-	key     []byte
-	data    []byte
-	deleted bool
-}
-
-// Funció per intentar parsejar un registre
-func tryParseRecord(data []byte, position int64, fileSize int64) (*recordInfo, int64, error) {
-	if position >= fileSize {
-		return nil, 0, fmt.Errorf("position out of bounds")
-	}
-
-	pos := position
-	typeByte := data[pos]
-	deleted := (typeByte & 0x80) != 0
-	baseType := typeByte & 0x0F
-	pos++
-
-	// Llegir keySize
-	if pos >= fileSize {
-		return nil, 0, fmt.Errorf("incomplete record")
-	}
-	keySize := int(data[pos])
-	pos++
-
-	// Llegir key
-	if pos+int64(keySize) > fileSize {
-		return nil, 0, fmt.Errorf("incomplete key")
-	}
-	key := make([]byte, keySize)
-	copy(key, data[pos:pos+int64(keySize)])
-	pos += int64(keySize)
-
-	// Llegir dataSize segons el type
-	var dataSize int64
-	switch baseType {
-	case 0x01: // 1 byte
-		if pos >= fileSize {
-			return nil, 0, fmt.Errorf("incomplete data size")
-		}
-		dataSize = int64(data[pos])
-		pos++
-	case 0x02: // 2 bytes
-		if pos+1 >= fileSize {
-			return nil, 0, fmt.Errorf("incomplete data size")
-		}
-		dataSize = int64(data[pos]) | int64(data[pos+1])<<8
-		pos += 2
-	case 0x04: // 4 bytes
-		if pos+3 >= fileSize {
-			return nil, 0, fmt.Errorf("incomplete data size")
-		}
-		dataSize = int64(data[pos]) | int64(data[pos+1])<<8 | int64(data[pos+2])<<16 | int64(data[pos+3])<<24
-		pos += 4
-	case 0x08: // 8 bytes
-		if pos+7 >= fileSize {
-			return nil, 0, fmt.Errorf("incomplete data size")
-		}
-		dataSize = int64(data[pos]) | int64(data[pos+1])<<8 | int64(data[pos+2])<<16 | int64(data[pos+3])<<24 |
-			int64(data[pos+4])<<32 | int64(data[pos+5])<<40 | int64(data[pos+6])<<48 | int64(data[pos+7])<<56
-		pos += 8
-	default:
-		return nil, 0, fmt.Errorf("invalid type")
-	}
-
-	// Comprovar que dataSize és raonable
-	if dataSize < 0 || pos+dataSize > fileSize {
-		return nil, 0, fmt.Errorf("invalid data size")
-	}
-
-	// Llegir data
-	recordData := make([]byte, dataSize)
-	copy(recordData, data[pos:pos+dataSize])
-	pos += dataSize
-
-	// Llegir CRC (2 o 4 bytes segons dataSize)
-	crcSize := int64(2)
-	if dataSize > 255 {
-		crcSize = 4
-	}
-
-	if pos+crcSize > fileSize {
-		return nil, 0, fmt.Errorf("incomplete CRC")
-	}
-
-	// Per simplificar, no verifiquem el CRC aquí
-	// En producció caldria verificar-lo
-	pos += crcSize
-
-	recordSize := pos - position
-
-	return &recordInfo{
-		key:     key,
-		data:    recordData,
-		deleted: deleted,
-	}, recordSize, nil
 }
 
 // Backup handler
@@ -2401,18 +2248,21 @@ func backupHandler(c echo.Context) error {
 		req.BackupName = "backup.json"
 	}
 
-	db, err := skv.OpenWithOptions(req.Filename, skv.DefaultOptions())
-	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot open database: "+err.Error())
-	}
-	defer db.Close()
-
 	// Create temporary file for backup
-	tmpFile := "/tmp/" + req.BackupName
-	if err := db.Backup(tmpFile); err != nil {
+	tmpDir, err := os.MkdirTemp("", "eskv-backup-")
+	if err != nil {
+		return c.String(http.StatusInternalServerError, "Cannot create temporary directory: "+err.Error())
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpFile := filepath.Join(tmpDir, "backup.json")
+
+	// Fer servir el pool: SKV no permet obrir la mateixa BD dues vegades
+	err = withDB(req.Filename, skv.DefaultOptions(), func(db *skv.SKV) error {
+		return db.Backup(tmpFile)
+	})
+	if err != nil {
 		return c.String(http.StatusInternalServerError, "Cannot create backup: "+err.Error())
 	}
-	defer os.Remove(tmpFile)
 
 	// Send file to client
 	return c.File(tmpFile)
@@ -2452,26 +2302,17 @@ func restoreHandler(c echo.Context) error {
 	dst.Close()
 	defer os.Remove(tmpFile)
 
-	// Tancar connexió en cache abans del restore per forçar recàrrega
-	dbPoolMutex.Lock()
-	if conn, exists := dbPool[filepath]; exists {
-		conn.db.Close()
-		delete(dbPool, filepath)
-	}
-	dbPoolMutex.Unlock()
-
-	// Open database and restore
-	db, err := skv.OpenWithOptions(filepath, skv.DefaultOptions())
+	count := 0
+	err = withDB(filepath, skv.DefaultOptions(), func(db *skv.SKV) error {
+		if err := db.Restore(tmpFile); err != nil {
+			return err
+		}
+		count = db.Count()
+		return nil
+	})
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Cannot open database: "+err.Error())
-	}
-	defer db.Close()
-
-	if err := db.Restore(tmpFile); err != nil {
 		return c.String(http.StatusInternalServerError, "Cannot restore backup: "+err.Error())
 	}
-
-	count := db.Count()
 	return c.String(http.StatusOK, fmt.Sprintf("Backup restaurat correctament! (%d claus)", count))
 }
 

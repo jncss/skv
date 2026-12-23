@@ -59,7 +59,7 @@ func main() {
 		json.Unmarshal(data, &p)
 		return []byte(p.Category)
 	})
-	fmt.Println("Index created\n")
+	fmt.Print("Index created\n\n")
 
 	// Example 1: Iterate all products (primary keys)
 	fmt.Println("3. All products (sorted by SKU):")

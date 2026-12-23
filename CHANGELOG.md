@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - Unreleased
+
+### Added
+- **AES-256-GCM encryption** with a key derived from the password (PBKDF2) for new databases. Databases encrypted by earlier versions keep working with their original encryption
+- A wrong password is detected: `ErrWrongPassword`, `ErrEncrypted`
+- `CopyTo` and `skv copy`: copy to a new database with another password, encryption or compression
+- `RecoverFile`: recover records from damaged files. Used by `skv recover`, which corrupted compressed records, and by the web editor, which did not check the CRC
+- A database can only be open once: `ErrLocked`
+- LICENSE file and automated tests on Linux, Windows and macOS
+
+### Changed
+- Files created by a newer version of SKV are rejected
+- `Restore` returns an error if the password of the backup is different, instead of storing unreadable data
+- Compression has no effect together with AES encryption
+- Generated files, binaries and example data are no longer in the repository
+
+### Fixed
+- `Cursor.Value` and `Cursor.Seek` in index cursors
+- `PrefixCursor` and `PrefixIndexCursor` returned keys without the prefix, and failed with some non-ASCII prefixes
+- Reverse cursors started again after reaching the end
+
 ## [0.8.1] - Unreleased
 
 ### Fixed

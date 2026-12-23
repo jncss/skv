@@ -10,12 +10,12 @@ import (
 )
 
 func main() {
-	fmt.Println("=== Backup and Restore ===\n")
+	fmt.Print("=== Backup and Restore ===\n\n")
 
 	os.MkdirAll("data", 0755)
 
 	// --- Step 1: Create a database with sample data ---
-	fmt.Println("1. Creating database with sample data:\n")
+	fmt.Print("1. Creating database with sample data:\n\n")
 
 	db, err := skv.Open("data/production")
 	if err != nil {
@@ -47,7 +47,7 @@ func main() {
 	})
 
 	// --- Step 2: Create a backup ---
-	fmt.Println("\n2. Creating backup:\n")
+	fmt.Print("\n2. Creating backup:\n\n")
 
 	backupFile := "data/backup.json"
 	err = db.Backup(backupFile)
@@ -74,7 +74,7 @@ func main() {
 	db.Close()
 
 	// --- Step 3: Simulate data loss ---
-	fmt.Println("\n3. Simulating data loss:\n")
+	fmt.Print("\n3. Simulating data loss:\n\n")
 
 	// Delete the original database file
 	err = os.Remove("data/production.skv")
@@ -85,7 +85,7 @@ func main() {
 	fmt.Println("✓ Original database deleted (simulating data loss)")
 
 	// --- Step 4: Restore from backup ---
-	fmt.Println("\n4. Restoring from backup:\n")
+	fmt.Print("\n4. Restoring from backup:\n\n")
 
 	// Open a new database (will be empty)
 	restoredDB, err := skv.Open("data/restored")
@@ -106,7 +106,7 @@ func main() {
 	fmt.Printf("  Database now has %d keys\n", restoredDB.Count())
 
 	// Verify restored data
-	fmt.Println("\n5. Verifying restored data:\n")
+	fmt.Print("\n5. Verifying restored data:\n\n")
 
 	restored := 0
 	restoredDB.ForEachString(func(key string, value string) error {
@@ -118,7 +118,7 @@ func main() {
 	fmt.Printf("\n✓ Verified %d restored records\n", restored)
 
 	// --- Step 5: Backup best practices ---
-	fmt.Println("\n6. Backup Best Practices:\n")
+	fmt.Print("\n6. Backup Best Practices:\n\n")
 
 	fmt.Println("Regular backups:")
 	fmt.Println("  • Create backups before major operations")
@@ -139,7 +139,7 @@ func main() {
 	fmt.Println("  • Testing with production data")
 
 	// --- Step 6: Example backup workflow ---
-	fmt.Println("\n7. Example: Automated backup workflow:\n")
+	fmt.Print("\n7. Example: Automated backup workflow:\n\n")
 
 	// Create a timestamped backup
 	timestamp := "2024-12-06_120000"
@@ -166,7 +166,7 @@ func main() {
 	}
 
 	// --- Step 7: Compact before backup ---
-	fmt.Println("\n8. Optimization: Compact before backup:\n")
+	fmt.Print("\n8. Optimization: Compact before backup:\n\n")
 
 	// Check stats
 	stats, _ := restoredDB.Verify()

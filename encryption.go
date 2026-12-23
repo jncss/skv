@@ -1,18 +1,16 @@
 package skv
 
-import (
-	"fmt"
-)
-
 // EncryptionType represents the type of encryption algorithm to use
 type EncryptionType int
 
 const (
 	// EncryptionNone means no encryption is applied
 	EncryptionNone EncryptionType = iota
-	// EncryptionAES uses AES encryption (via easyaes library)
+	// EncryptionAES uses AES-256-GCM with a key derived from the password.
+	// Databases created by v0.8 and earlier keep using their original encryption
 	EncryptionAES
-	// EncryptionSimpleCipher uses the simplecipher library with custom cipher
+	// EncryptionSimpleCipher uses the simplecipher library with custom cipher.
+	// It is only obfuscation: use EncryptionAES to protect data
 	EncryptionSimpleCipher
 )
 
@@ -30,67 +28,19 @@ func (e EncryptionType) String() string {
 	}
 }
 
-// encryptor is an internal interface for encryption operations
+// encryptor is an internal interface for encryption operations. Values are
+// encrypted together with the plain key they belong to
 type encryptor interface {
-	encrypt(data []byte) ([]byte, error)
-	decrypt(data []byte) ([]byte, error)
+	encryptKey(key []byte) ([]byte, error)
+	decryptKey(data []byte) ([]byte, error)
+	encryptValue(key, value []byte) ([]byte, error)
+	decryptValue(key, data []byte) ([]byte, error)
 }
 
 // noEncryption is a no-op encryptor
 type noEncryption struct{}
 
-func (n *noEncryption) encrypt(data []byte) ([]byte, error) {
-	return data, nil
-}
-
-func (n *noEncryption) decrypt(data []byte) ([]byte, error) {
-	return data, nil
-}
-
-// easyAESEncryptor wraps AES encryption (easyaes library)
-type easyAESEncryptor struct {
-	key string
-}
-
-func (e *easyAESEncryptor) encrypt(data []byte) ([]byte, error) {
-	// Import easyaes dynamically to avoid compile errors if not installed
-	// For now, we'll use a placeholder that will be replaced with actual import
-	return encryptWithAES(string(data), e.key)
-}
-
-func (e *easyAESEncryptor) decrypt(data []byte) ([]byte, error) {
-	return decryptWithAES(string(data), e.key)
-}
-
-// simpleCipherEncryptor wraps the simplecipher library
-type simpleCipherEncryptor struct {
-	key string
-}
-
-func (s *simpleCipherEncryptor) encrypt(data []byte) ([]byte, error) {
-	return encryptWithSimpleCipher(string(data), s.key)
-}
-
-func (s *simpleCipherEncryptor) decrypt(data []byte) ([]byte, error) {
-	return decryptWithSimpleCipher(string(data), s.key)
-}
-
-// createEncryptor creates an encryptor based on the type and password
-func createEncryptor(encType EncryptionType, password string) (encryptor, error) {
-	switch encType {
-	case EncryptionNone:
-		return &noEncryption{}, nil
-	case EncryptionAES:
-		if password == "" {
-			return nil, fmt.Errorf("password required for AES encryption")
-		}
-		return &easyAESEncryptor{key: password}, nil
-	case EncryptionSimpleCipher:
-		if password == "" {
-			return nil, fmt.Errorf("password required for SimpleCipher encryption")
-		}
-		return &simpleCipherEncryptor{key: password}, nil
-	default:
-		return nil, fmt.Errorf("unknown encryption type: %v", encType)
-	}
-}
+func (*noEncryption) encryptKey(key []byte) ([]byte, error)        { return key, nil }
+func (*noEncryption) decryptKey(data []byte) ([]byte, error)       { return data, nil }
+func (*noEncryption) encryptValue(_, value []byte) ([]byte, error) { return value, nil }
+func (*noEncryption) decryptValue(_, data []byte) ([]byte, error)  { return data, nil }

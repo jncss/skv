@@ -2,30 +2,17 @@
 
 A Go library for storing key/value data in a sequential binary file format.
 
-[![Production Ready](https://img.shields.io/badge/production-ready-green.svg)](https://github.com/jncss/skv)
-[![Test Coverage](https://img.shields.io/badge/coverage-81.0%25-green.svg)](https://github.com/jncss/skv)
-[![Tests Passing](https://img.shields.io/badge/tests-238%20passing-brightgreen.svg)](https://github.com/jncss/skv)
+[![Tests](https://github.com/jncss/skv/actions/workflows/test.yml/badge.svg)](https://github.com/jncss/skv/actions/workflows/test.yml)
 [![Go Version](https://img.shields.io/badge/go-1.24.0+-blue.svg)](https://golang.org/dl/)
 
-**Performance Metrics:**
-- ⚡ **199 writes/sec** - With WAL enabled (crash-safe, default)
-- 🔒 **734 writes/sec** - Without WAL (3.7x faster, no durability guarantee)
-- 🚀 **732,000 reads/sec** - In-memory cached lookups (4.9 μs/op)
-- 🔄 **154 updates/sec** - With WAL and automatic space reuse
-- 🔄 **374 updates/sec** - Without WAL (2.4x faster)
-- 🗑️ **109 deletes/sec** - With WAL enabled
-- 🗑️ **746 deletes/sec** - Without WAL (6.8x faster)
-- 📊 **WAL overhead** - ~73% slower writes, 0% impact on reads
-- 🧵 **1,900 ops/sec** - Concurrent operations (10 goroutines, race-free)
-- 📦 **37% reduction** - Average compaction savings
-- ✅ **238 tests** - All passing (comprehensive coverage including streaming, safety, context, indexes, cursors, WAL, rollback protection, string convenience functions, atomic transactions, and encryption)
-- 💾 **O(1) memory** - Streaming operations with constant memory usage regardless of file size
+Every write is durable: it is synced to disk, and applied completely or not at all even if
+there is a crash. See [Performance](#performance-considerations) for what this costs.
 
 ## Features
 
-- **Encryption** - Optional AES or custom cipher encryption for keys and values (password-based, via EasyAES or SimpleCipher)
+- **Encryption** - Optional AES-256-GCM encryption for keys and values, with a key derived from a password
 - **Atomic Transactions** - ACID guarantees with Begin/Commit/Rollback for multi-operation atomicity (all-or-nothing)
-- **Write-Ahead Log (WAL)** - Crash recovery with automatic operation replay for guaranteed durability and transaction recovery
+- **Write-Ahead Log (WAL)** - Operations interrupted by a crash are completed or reverted when the database is opened
 - **Structured Logging** - Built-in logging support with JSONLogger, TextLogger, and custom loggers for observability
 - **Compression** - Transparent LZ4/Snappy compression for reduced storage (optional, configurable per database)
 - **Sequential file format** - All writes are append-only for simplicity and reliability
@@ -62,9 +49,9 @@ Every SKV file starts with a 6-byte header:
 | Field | Size | Description |
 |-------|------|-------------|
 | Magic | 3 bytes | Always "SKV" (0x53 0x4B 0x56) to identify the file format |
-| Version | 3 bytes | Version number: Major.Minor.Patch (e.g., 0.8.1) |
+| Version | 3 bytes | Version number: Major.Minor.Patch (e.g., 0.9.0) |
 
-**Current version:** 0.8.1
+**Current version:** 0.9.0
 
 ### Record Format
 
@@ -167,7 +154,7 @@ skv foreach mydb.skv      # Show all key=value pairs
 - **Maintenance**: `backup`, `restore`, `verify`, `compact`
 - **Help**: `help`
 
-See [tools/cli/README.md](tools/cli/README.md) for complete CLI documentation with examples and use cases.
+See [tools/skv/README.md](tools/skv/README.md) for complete CLI documentation with examples and use cases.
 
 ## Quick Start
 
@@ -947,7 +934,7 @@ All public methods are thread-safe and can be safely called from multiple gorout
 
 **Testing:** All operations have been tested with Go's race detector (`go test -race`) to ensure thread safety.
 
-**Note:** This library is designed for single-process use. Multiple processes accessing the same database file simultaneously is not supported and may result in data corruption.
+**Note:** A database can only be open once. `Open` returns `ErrLocked` if it is already open, by the same or another process. Locks are not available in some network file systems.
 
 ## Testing
 
@@ -989,14 +976,9 @@ The library includes comprehensive tests covering:
 
 **Stress tests:**
 - **TestStress10000Records**: Intensive test with 10,000 records
-  - Insert: ~750 records/sec (with WAL disabled for stress test performance)
-  - Read: ~732,000 reads/sec (cached)
-  - Update: ~365 updates/sec (with WAL disabled)
-  - Mixed operations: ~1,000 ops/sec
   - Compaction: ~37% file size reduction
   
 - **TestStressConcurrent**: 10 goroutines × 1,000 operations each
-  - Throughput: ~1,700-1,900 ops/sec
   - Zero race conditions detected
   
 - **TestStressLargeValues**: Values from 1KB to 1MB
@@ -1007,13 +989,6 @@ The library includes comprehensive tests covering:
   - 5 cycles of open/close/reopen
   - 5,000 records persisted correctly
   - Cache rebuilt successfully each time
-
-**Total test count:** 102 tests
-- 76 functional tests (basic operations, advanced features, integrity, lifecycle)
-- 15 stress tests (large datasets, concurrent operations, large values)
-- 11 error/coverage tests (error handling, edge cases)
-
-**Test coverage:** 81.8% of statements
 
 **Production readiness verified:**
 - ✅ Stable performance with thousands of records
@@ -1026,37 +1001,30 @@ The library includes comprehensive tests covering:
 
 ## Performance Considerations
 
-- **Writes with WAL** are crash-safe (~199 inserts/sec, ~154 updates/sec, ~109 deletes/sec)
-- **Writes without WAL** are 2.4-6.8x faster (~734 inserts/sec, ~374 updates/sec, ~746 deletes/sec) but lose durability guarantee
-- **Reads** are extremely fast thanks to in-memory cache (~732,000 reads/sec, 4.9 μs/op)
-- **WAL overhead** is ~73% on writes, 0% on reads (3 fsyncs per operation dominate write time)
+- **Writes** wait for the disk to sync several times, so their speed depends on the disk, not on the CPU
+- **To write many records, use `PutBatch` or a transaction**: they sync once for all of them
+- **Reads** need one disk access, normally served by the file cache of the operating system
+- **Opening** an encrypted database takes about 0.1 s, to make guessing the password expensive
 - **Deletes** are O(1) for key lookups (cache) + O(1) for marking deleted
 - **Keys listing** is O(1) using the cache
-- **Concurrent operations**: ~1,700-1,900 ops/sec with 10 goroutines
 - **Memory usage:** Only key strings and file positions are cached (approximately 8 bytes overhead per key)
 
-### Benchmark Results (Go benchmarks, 100-byte values)
+### Reference results
 
-```
-Operation                Throughput      Time/op      Speedup   Notes
-─────────────────────────────────────────────────────────────────────────────
-Put (with WAL)              199 ops/sec     5.0 ms              Crash-safe, default
-Put (without WAL)           734 ops/sec     1.4 ms    3.7x      No durability guarantee
-Get (cached)            732,000 ops/sec     4.9 μs              From memory cache
-Update (with WAL)           154 ops/sec     6.5 ms              Crash-safe
-Update (without WAL)        374 ops/sec     2.7 ms    2.4x      No durability guarantee
-Delete (with WAL)           109 ops/sec     9.2 ms              Crash-safe
-Delete (without WAL)        746 ops/sec     1.3 ms    6.8x      No durability guarantee
-Concurrent (10 threads)   1,900 ops/sec                         Race detector clean
-Compaction                 10 seconds                            10K records, 37% reduction
-```
+100-byte values, one goroutine, in a container with an SSD. Measure on your own hardware.
 
-**WAL Impact:** Write-Ahead Log provides crash recovery and durability at the cost of ~73% write throughput due to fsync overhead (3 fsyncs per operation). Reads are completely unaffected. For bulk imports, temporarily disable WAL with `db.wal.Disable()` to achieve 3-7x faster writes.
+| Operation | Throughput |
+|-----------|-----------|
+| `Put` | ~100/s |
+| `PutBatch` of 1,000 records | ~10 ms in total |
+| `Update` | ~50-110/s |
+| `Delete` | ~130-390/s |
+| `Get` | ~110,000/s |
 
 This library is best suited for:
 - Applications requiring data durability and crash recovery (WAL enabled by default)
 - Small to large datasets where all keys can fit in memory (tested with 10,000+ keys)
-- Read-heavy workloads (thanks to O(1) cache lookups with 728K+ reads/sec)
+- Read-heavy workloads (thanks to O(1) cache lookups)
 - Write-moderate workloads where durability is valued over raw speed
 - Concurrent applications (thread-safe, tested with 10 concurrent goroutines)
 - Scenarios where simplicity and reliability are important
@@ -1101,15 +1069,15 @@ See [COMPRESSION.md](COMPRESSION.md) for detailed documentation including:
 
 ## Additional Documentation
 
-- **[ENCRYPTION.md](ENCRYPTION.md)** - Encryption with EasyAES and SimpleCipher
+- **[ENCRYPTION.md](ENCRYPTION.md)** - Encryption format and usage
 - **[WAL.md](WAL.md)** - Write-Ahead Log internals and crash recovery
 - **[LOGGING.md](LOGGING.md)** - Logging support
 - **[COMPRESSION.md](COMPRESSION.md)** - Compression algorithms and performance
 - **[CURSORS.md](CURSORS.md)** - Cursor iteration and range queries
 - **[TESTING.md](TESTING.md)** - Test coverage and methodology
 - **[examples/](examples/)** - Comprehensive usage examples
-- **[tools/cli/README.md](tools/cli/README.md)** - Command-line interface guide
+- **[tools/skv/README.md](tools/skv/README.md)** - Command-line interface guide
 
 ## License
 
-MIT License
+[MIT License](LICENSE)

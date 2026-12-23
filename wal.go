@@ -68,8 +68,7 @@ func OpenWAL(path string, logger Logger) (*WAL, error) {
 		return nil, fmt.Errorf("failed to create WAL directory: %w", err)
 	}
 
-	// Open file with read-write, create if not exists
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+	file, err := openLocked(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open WAL file: %w", err)
 	}
@@ -108,6 +107,31 @@ func OpenWAL(path string, logger Logger) (*WAL, error) {
 	}
 
 	return wal, nil
+}
+
+// openLocked opens or creates a file and locks it. The WAL also acts as the lock
+// of the database, because it stays open and is not replaced when compacting
+func openLocked(path string) (*os.File, error) {
+	for {
+		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+		if err != nil {
+			return nil, err
+		}
+		if err := lockFile(file); err != nil {
+			file.Close()
+			return nil, err
+		}
+		// The previous owner may have removed the file before we locked it
+		opened, err := file.Stat()
+		if err != nil {
+			file.Close()
+			return nil, err
+		}
+		if current, err := os.Stat(path); err == nil && os.SameFile(opened, current) {
+			return file, nil
+		}
+		file.Close()
+	}
 }
 
 // writeHeader writes the WAL file header
@@ -548,7 +572,10 @@ func (w *WAL) Close() error {
 	filePath := w.filePath
 	isEmpty := info.Size() <= WALHeaderSize
 
-	// Close the file first
+	if isEmpty && removeBeforeClose {
+		os.Remove(filePath)
+		isEmpty = false
+	}
 	if err := w.file.Close(); err != nil {
 		return err
 	}

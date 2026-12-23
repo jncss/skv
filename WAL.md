@@ -129,30 +129,8 @@ db.Delete([]byte("key"))
 
 The WAL file is created as `mydata.skv.wal`.
 
-### Manual Control (Advanced)
-
-You can access the WAL directly if needed:
-
-```go
-// Disable WAL temporarily (e.g., for bulk imports)
-db.wal.Disable()
-
-// ... bulk operations ...
-
-// Re-enable WAL
-db.wal.Enable()
-
-// Check if WAL is enabled
-if db.wal.IsEnabled() {
-    fmt.Println("WAL is active")
-}
-
-// Get WAL file size
-size, _ := db.wal.Size()
-fmt.Printf("WAL size: %d bytes\n", size)
-```
-
-**⚠️ Warning**: Disabling WAL removes crash-recovery protection. Only disable for bulk operations where you can re-run the entire batch if needed.
+The WAL file also acts as the lock of the database: `Open` returns `ErrLocked` if it is
+already open. Do not delete it while the database is open, or after a crash.
 
 ## Recovery Process
 
@@ -220,22 +198,12 @@ db.BeginBatch()
 db.Put([]byte("key1"), []byte("value1"))
 db.Put([]byte("key2"), []byte("value2"))
 db.Put([]byte("key3"), []byte("value3"))
-db.CommitBatch() // Single WAL commit for all operations
 ```
 
-#### 2. Disable for Bulk Imports
+#### 2. Use PutBatch for Bulk Imports
 
-For large imports where re-running is acceptable:
-
-```go
-db.wal.Disable()
-
-for _, record := range millionsOfRecords {
-    db.Put(record.Key, record.Value)
-}
-
-db.wal.Enable()
-```
+`PutBatch` and transactions sync to disk once for all their records, so they are much faster
+than individual writes. Each call is atomic.
 
 #### 3. Use Update Instead of Put+Delete
 
