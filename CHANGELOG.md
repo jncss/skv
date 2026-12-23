@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.8.1] - Unreleased
+## [0.8.1] - 2026-12-23
 
 ### Fixed
 - **Keys lost after reopening**: an updated record stored in reused space before its old copy was not found after reopening the file. Affected keys are visible again when opening the file with this version
