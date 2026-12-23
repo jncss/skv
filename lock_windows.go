@@ -1,6 +1,7 @@
 package skv
 
 import (
+	"errors"
 	"os"
 	"syscall"
 	"unsafe"
@@ -29,4 +30,10 @@ func lockFile(file *os.File) error {
 		return ErrLocked
 	}
 	return err
+}
+
+// isSharingViolation reports whether a file could not be opened because another
+// process is using it
+func isSharingViolation(err error) bool {
+	return errors.Is(err, syscall.Errno(32))
 }

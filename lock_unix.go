@@ -27,3 +27,6 @@ func lockFile(file *os.File) error {
 		return err
 	}
 }
+
+// isSharingViolation is only relevant in Windows
+func isSharingViolation(error) bool { return false }

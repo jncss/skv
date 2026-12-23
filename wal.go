@@ -115,6 +115,9 @@ func openLocked(path string) (*os.File, error) {
 	for {
 		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
 		if err != nil {
+			if isSharingViolation(err) {
+				return nil, ErrLocked // Another process is removing it
+			}
 			return nil, err
 		}
 		if err := lockFile(file); err != nil {

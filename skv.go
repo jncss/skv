@@ -422,24 +422,22 @@ func OpenWithOptions(name string, opts *Options) (*SKV, error) {
 	}
 	name = withExtension(name)
 
-	// Open or create the file with read/write permissions
-	file, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0644)
-	if err != nil {
+	// The directory must exist: OpenWAL would create it
+	if _, err := os.Stat(filepath.Dir(name)); err != nil {
 		return nil, fmt.Errorf("error opening file %s: %w", name, err)
 	}
 
-	// Open WAL file (same name with .wal extension)
+	// Open WAL file (same name with .wal extension), which locks the database.
+	// The data file must not be opened before: it could be replaced by Compact in
+	// another process, and in Windows having it open would make Compact fail
 	walPath := name + ".wal"
 	wal, err := OpenWAL(walPath, opts.Logger)
 	if err != nil {
-		file.Close()
 		return nil, fmt.Errorf("error opening WAL: %w", err)
 	}
 
-	// The WAL is now locked. Until this moment another process could have replaced
-	// the file by compacting it, so it has to be opened again
-	file.Close()
-	file, err = os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0644)
+	// Open or create the file with read/write permissions
+	file, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0644)
 	if err != nil {
 		wal.Close()
 		return nil, fmt.Errorf("error opening file %s: %w", name, err)
