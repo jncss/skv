@@ -265,10 +265,11 @@ func (s *SKV) LoadIndex(indexName, filename string, keyFunc func([]byte) []byte)
 
 // RebuildIndex rebuilds an existing index from scratch
 func (s *SKV) RebuildIndex(name string) error {
-	s.mu.Lock()
+	s.mu.Lock() // Reading moves the file position, so it must be exclusive
+	defer s.mu.Unlock()
+
 	idx, exists := s.indexes[name]
 	if !exists {
-		s.mu.Unlock()
 		return fmt.Errorf("index %s not found", name)
 	}
 
@@ -276,12 +277,8 @@ func (s *SKV) RebuildIndex(name string) error {
 	idx.mu.Lock()
 	idx.index = make(map[string][]string)
 	idx.mu.Unlock()
-	s.mu.Unlock()
 
 	// Rebuild from data
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	for primaryKey, pos := range s.cache {
 		// Seek to record position
 		if _, err := s.file.Seek(pos, io.SeekStart); err != nil {

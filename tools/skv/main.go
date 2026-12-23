@@ -62,6 +62,8 @@ func main() {
 		handleVerify()
 	case "compact":
 		handleCompact()
+	case "audit":
+		handleAudit()
 	case "recover":
 		handleRecover()
 	case "help":
@@ -115,6 +117,7 @@ func printUsage() {
 	fmt.Println("    restore <db> <json-file>         Restore from backup")
 	fmt.Println("    verify <db>                      Check integrity & stats")
 	fmt.Println("    compact <db>                     Remove deleted records")
+	fmt.Println("    audit <db>                       Find keys affected by bugs of v0.8.0 and earlier")
 	fmt.Println("    recover <corrupted> <recovered>  Recover valid records from corrupted file")
 	fmt.Println()
 	fmt.Println("  Help:")
@@ -250,6 +253,13 @@ func printHelp() {
 	fmt.Println("COMPACT - Remove deleted records")
 	fmt.Println("  Usage: skv compact <database>")
 	fmt.Println("  Note: Reduces file size by removing wasted space")
+	fmt.Println()
+	fmt.Println("AUDIT - Find keys that v0.8.0 and earlier could lose")
+	fmt.Println("  Usage: skv audit <database>")
+	fmt.Println("  Description: Lists keys that were hidden after reopening the database, and")
+	fmt.Println("               keys with more than one active value. Does not modify the file.")
+	fmt.Println("  Note: Run it before writing to the file with v0.8.1 or later, and with")
+	fmt.Println("        the database closed.")
 	fmt.Println()
 	fmt.Println("RECOVER - Recover valid records from corrupted database")
 	fmt.Println("  Usage: skv recover <corrupted-file> <recovered-file>")

@@ -233,18 +233,6 @@ func (tx *Transaction) Commit() error {
 
 	startTime := time.Now()
 
-	// Log transaction begin to WAL
-	if tx.skv.wal != nil {
-		if err := tx.skv.wal.LogBeginTx(tx.id); err != nil {
-			if tx.skv.logger != nil {
-				tx.skv.logger.Error("Failed to log transaction begin",
-					Field{Key: "tx_id", Value: tx.id},
-					Field{Key: "error", Value: err.Error()})
-			}
-			return fmt.Errorf("failed to log transaction begin: %w", err)
-		}
-	}
-
 	// Validate all operations first (before any writes)
 	for i, op := range tx.operations {
 		key := string(op.key)
@@ -253,10 +241,6 @@ func (tx *Transaction) Commit() error {
 		case txOpPut:
 			// Key must NOT exist
 			if _, exists := tx.skv.cache[key]; exists {
-				// Rollback transaction in WAL
-				if tx.skv.wal != nil {
-					_ = tx.skv.wal.LogRollbackTx(tx.id)
-				}
 				if tx.skv.logger != nil {
 					tx.skv.logger.Warn("Transaction validation failed: key exists",
 						Field{Key: "tx_id", Value: tx.id},
@@ -269,10 +253,6 @@ func (tx *Transaction) Commit() error {
 		case txOpUpdate, txOpDelete:
 			// Key MUST exist
 			if _, exists := tx.skv.cache[key]; !exists {
-				// Rollback transaction in WAL
-				if tx.skv.wal != nil {
-					_ = tx.skv.wal.LogRollbackTx(tx.id)
-				}
 				if tx.skv.logger != nil {
 					tx.skv.logger.Warn("Transaction validation failed: key not found",
 						Field{Key: "tx_id", Value: tx.id},
@@ -284,102 +264,30 @@ func (tx *Transaction) Commit() error {
 		}
 	}
 
-	// All validations passed - now execute operations
-	// Save original state for rollback
-	originalCache := make(map[string]int64)
-	for key, pos := range tx.skv.cache {
-		originalCache[key] = pos
+	// Only the last operation on each key matters
+	last := make(map[string]txOperation, len(tx.operations))
+	for _, op := range tx.operations {
+		last[string(op.key)] = op
+	}
+	var puts []putOp
+	var deletes []string
+	for key, op := range last {
+		if op.opType == txOpDelete {
+			deletes = append(deletes, key)
+			continue
+		}
+		put, err := tx.skv.newPutOp(op.key, op.data)
+		if err != nil {
+			return fmt.Errorf("failed to prepare record for key %q: %w", key, err)
+		}
+		puts = append(puts, put)
 	}
 
-	// Execute all operations
-	for i, op := range tx.operations {
-		key := string(op.key)
-
-		// Log to WAL
-		if tx.skv.wal != nil {
-			var err error
-			switch op.opType {
-			case txOpPut, txOpUpdate:
-				err = tx.skv.wal.LogPut(op.key, op.data)
-			case txOpDelete:
-				err = tx.skv.wal.LogDelete(op.key)
-			}
-			if err != nil {
-				// Restore original state
-				tx.skv.cache = originalCache
-				if tx.skv.wal != nil {
-					_ = tx.skv.wal.LogRollbackTx(tx.id)
-				}
-				if tx.skv.logger != nil {
-					tx.skv.logger.Error("Failed to log operation to WAL",
-						Field{Key: "tx_id", Value: tx.id},
-						Field{Key: "operation", Value: i},
-						Field{Key: "error", Value: err.Error()})
-				}
-				return fmt.Errorf("failed to log operation %d: %w", i, err)
-			}
-		}
-
-		// Write to data file
-		switch op.opType {
-		case txOpPut, txOpUpdate:
-			recordPos, err := tx.skv.writeRecord(op.key, op.data)
-			if err != nil {
-				// Restore original state
-				tx.skv.cache = originalCache
-				if tx.skv.wal != nil {
-					_ = tx.skv.wal.LogRollbackTx(tx.id)
-				}
-				if tx.skv.logger != nil {
-					tx.skv.logger.Error("Failed to write record",
-						Field{Key: "tx_id", Value: tx.id},
-						Field{Key: "operation", Value: i},
-						Field{Key: "error", Value: err.Error()})
-				}
-				return fmt.Errorf("failed to write record for operation %d: %w", i, err)
-			}
-			tx.skv.cache[key] = recordPos
-
-		case txOpDelete:
-			if err := tx.skv.deleteInternal(op.key); err != nil {
-				// Restore original state
-				tx.skv.cache = originalCache
-				if tx.skv.wal != nil {
-					_ = tx.skv.wal.LogRollbackTx(tx.id)
-				}
-				if tx.skv.logger != nil {
-					tx.skv.logger.Error("Failed to delete record",
-						Field{Key: "tx_id", Value: tx.id},
-						Field{Key: "operation", Value: i},
-						Field{Key: "error", Value: err.Error()})
-				}
-				return fmt.Errorf("failed to delete record for operation %d: %w", i, err)
-			}
-			delete(tx.skv.cache, key)
-		}
-	}
-
-	// Log commit to WAL
-	if tx.skv.wal != nil {
-		if err := tx.skv.wal.LogCommitTx(tx.id); err != nil {
-			// This is serious - we've applied changes but can't log commit
-			// We can't easily rollback at this point
-			if tx.skv.logger != nil {
-				tx.skv.logger.Error("Failed to log transaction commit (changes applied)",
-					Field{Key: "tx_id", Value: tx.id},
-					Field{Key: "error", Value: err.Error()})
-			}
-			return fmt.Errorf("failed to log transaction commit: %w", err)
-		}
-	}
-
-	// Sync to disk
-	if err := tx.skv.file.Sync(); err != nil {
-		if tx.skv.logger != nil {
-			tx.skv.logger.Warn("Failed to sync file after transaction",
-				Field{Key: "tx_id", Value: tx.id},
-				Field{Key: "error", Value: err.Error()})
-		}
+	if err := tx.skv.commit(puts, deletes); err != nil {
+		tx.skv.logger.Error("Transaction failed",
+			Field{Key: "tx_id", Value: tx.id},
+			Field{Key: "error", Value: err.Error()})
+		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
 	tx.committed = true
@@ -406,17 +314,6 @@ func (tx *Transaction) Rollback() error {
 	}
 	if tx.rolledBack {
 		return fmt.Errorf("transaction already rolled back")
-	}
-
-	// Log rollback to WAL if we have operations
-	if len(tx.operations) > 0 && tx.skv.wal != nil {
-		if err := tx.skv.wal.LogRollbackTx(tx.id); err != nil {
-			if tx.skv.logger != nil {
-				tx.skv.logger.Warn("Failed to log transaction rollback",
-					Field{Key: "tx_id", Value: tx.id},
-					Field{Key: "error", Value: err.Error()})
-			}
-		}
 	}
 
 	tx.rolledBack = true

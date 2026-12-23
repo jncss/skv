@@ -10,8 +10,10 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -24,7 +26,7 @@ const (
 	HeaderSize   = 6     // Total header size: 3 bytes magic + 3 bytes version
 	VersionMajor = 0     // Major version number
 	VersionMinor = 8     // Minor version number
-	VersionPatch = 0     // Patch version number
+	VersionPatch = 1     // Patch version number
 )
 
 // Record type based on the size of the data field
@@ -344,15 +346,18 @@ type FreeSpace struct {
 type SKV struct {
 	file            *os.File
 	filePath        string
-	cache           map[string]int64  // Cache: key -> file position
-	freeSpace       []FreeSpace       // List of free spaces (deleted records)
-	indexes         map[string]*Index // Secondary indexes
-	wal             *WAL              // Write-ahead log for durability
-	compressionType CompressionType   // Compression algorithm to use for new records
-	encryptor       encryptor         // Encryptor for encrypting keys and values
-	logger          Logger            // Logger for structured logging
-	txCounter       uint64            // Transaction counter for generating unique transaction IDs
-	mu              sync.RWMutex      // Mutex for thread-safe operations
+	cache           map[string]int64   // Cache: key -> file position
+	stale           map[string][]int64 // Superseded records that are still active in the file
+	stepHook        func(string)       // Used by the tests to simulate crashes
+	failed          error              // Set when the file can only be fixed by reopening it
+	freeSpace       []FreeSpace        // List of free spaces (deleted records)
+	indexes         map[string]*Index  // Secondary indexes
+	wal             *WAL               // Write-ahead log for durability
+	compressionType CompressionType    // Compression algorithm to use for new records
+	encryptor       encryptor          // Encryptor for encrypting keys and values
+	logger          Logger             // Logger for structured logging
+	txCounter       uint64             // Transaction counter for generating unique transaction IDs
+	mu              sync.RWMutex       // Mutex for thread-safe operations
 }
 
 // Options configures the behavior of an SKV database
@@ -392,19 +397,26 @@ func Open(name string) (*SKV, error) {
 	return OpenWithOptions(name, DefaultOptions())
 }
 
+// withExtension adds the .skv extension if the name doesn't have it
+func withExtension(name string) string {
+	if filepath.Ext(name) != ".skv" {
+		name += ".skv"
+	}
+	return name
+}
+
 // OpenWithOptions opens or creates a .skv file with custom options
 func OpenWithOptions(name string, opts *Options) (*SKV, error) {
 	if opts == nil {
 		opts = DefaultOptions()
 	}
-	// Fill in missing fields with defaults
+	// Fill in missing fields with defaults, without modifying the caller's options
+	copied := *opts
+	opts = &copied
 	if opts.Logger == nil {
 		opts.Logger = NullLogger()
 	}
-	// Add .skv extension if it doesn't have it
-	if len(name) < 4 || name[len(name)-4:] != ".skv" {
-		name += ".skv"
-	}
+	name = withExtension(name)
 
 	// Open or create the file with read/write permissions
 	file, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0644)
@@ -455,6 +467,12 @@ func OpenWithOptions(name string, opts *Options) (*SKV, error) {
 			wal.Close()
 			return nil, fmt.Errorf("error writing header: %w", err)
 		}
+		// A leftover WAL belongs to a file that no longer exists
+		if err := wal.Truncate(); err != nil {
+			file.Close()
+			wal.Close()
+			return nil, err
+		}
 	} else {
 		// Existing file - verify header
 		if err := skv.verifyHeader(); err != nil {
@@ -463,19 +481,12 @@ func OpenWithOptions(name string, opts *Options) (*SKV, error) {
 			return nil, fmt.Errorf("error verifying header: %w", err)
 		}
 
-		// Recover from WAL if there are uncommitted operations
-		if err := skv.recoverFromWAL(); err != nil {
+		// Build cache by scanning the file, recovering interrupted operations
+		if err := skv.load(); err != nil {
 			file.Close()
-			wal.Close()
-			return nil, fmt.Errorf("error recovering from WAL: %w", err)
+			wal.file.Close() // Keep the WAL: it may be needed to recover
+			return nil, err
 		}
-	}
-
-	// Build cache by scanning the file
-	if err := skv.rebuildCache(); err != nil {
-		file.Close()
-		wal.Close()
-		return nil, fmt.Errorf("error building cache: %w", err)
 	}
 
 	return skv, nil
@@ -523,149 +534,6 @@ func (s *SKV) verifyHeader() error {
 	}
 
 	// Header is valid - file position is now after header, ready to read records
-	return nil
-}
-
-// recoverFromWAL replays operations from the WAL if there are uncommitted changes
-func (s *SKV) recoverFromWAL() error {
-	// Check if WAL has any entries
-	walSize, err := s.wal.Size()
-	if err != nil {
-		return fmt.Errorf("error getting WAL size: %w", err)
-	}
-
-	// If WAL only has header, nothing to recover
-	if walSize <= WALHeaderSize {
-		return nil
-	}
-
-	// Recover entries from WAL
-	entries, err := s.wal.Recover()
-	if err != nil {
-		return fmt.Errorf("error recovering from WAL: %w", err)
-	}
-
-	// If no entries or only commit marker, nothing to do
-	if len(entries) == 0 {
-		return nil
-	}
-
-	// Disable WAL during recovery to avoid recursive logging
-	s.wal.Disable()
-	defer s.wal.Enable()
-
-	// Track active transactions: txID -> list of operations
-	activeTxs := make(map[uint64][]WALEntry)
-	var currentTxID uint64 = 0
-
-	// Replay operations
-	for i, entry := range entries {
-		switch entry.OpType {
-		case WALOpBeginTx:
-			// Start a new transaction
-			if len(entry.Key) == 8 {
-				txID := binary.BigEndian.Uint64(entry.Key)
-				activeTxs[txID] = make([]WALEntry, 0)
-				currentTxID = txID
-				if s.logger != nil {
-					s.logger.Debug("WAL recovery: transaction begin",
-						Field{Key: "tx_id", Value: txID})
-				}
-			}
-
-		case WALOpCommitTx:
-			// Commit a transaction - apply all its operations
-			if len(entry.Key) == 8 {
-				txID := binary.BigEndian.Uint64(entry.Key)
-				if ops, exists := activeTxs[txID]; exists {
-					// Apply all operations in the transaction
-					for _, op := range ops {
-						if err := s.applyWALOperation(op); err != nil {
-							if s.logger != nil {
-								s.logger.Warn("WAL recovery: error applying transaction operation",
-									Field{Key: "tx_id", Value: txID},
-									Field{Key: "error", Value: err.Error()})
-							}
-						}
-					}
-					delete(activeTxs, txID)
-					if s.logger != nil {
-						s.logger.Debug("WAL recovery: transaction committed",
-							Field{Key: "tx_id", Value: txID},
-							Field{Key: "operations", Value: len(ops)})
-					}
-				}
-				currentTxID = 0
-			}
-
-		case WALOpRollbackTx:
-			// Rollback a transaction - discard all its operations
-			if len(entry.Key) == 8 {
-				txID := binary.BigEndian.Uint64(entry.Key)
-				delete(activeTxs, txID)
-				currentTxID = 0
-				if s.logger != nil {
-					s.logger.Debug("WAL recovery: transaction rolled back",
-						Field{Key: "tx_id", Value: txID})
-				}
-			}
-
-		case WALOpPut, WALOpDelete:
-			if currentTxID != 0 {
-				// Operation is part of a transaction - buffer it
-				activeTxs[currentTxID] = append(activeTxs[currentTxID], *entry)
-			} else {
-				// Standalone operation - apply immediately
-				if err := s.applyWALOperation(*entry); err != nil {
-					if s.logger != nil {
-						s.logger.Warn("WAL recovery: error applying standalone operation",
-							Field{Key: "error", Value: err.Error()})
-					}
-				}
-			}
-
-		case WALOpCommit:
-			// Old-style commit marker - stop processing here
-			// (for backward compatibility with pre-transaction WAL)
-			if s.logger != nil {
-				s.logger.Debug("WAL recovery: found old-style commit marker, stopping",
-					Field{Key: "entry_index", Value: i})
-			}
-			goto endRecovery
-		}
-	}
-
-endRecovery:
-	// Any transactions that were not committed or rolled back are discarded
-	if len(activeTxs) > 0 {
-		if s.logger != nil {
-			s.logger.Warn("WAL recovery: discarding incomplete transactions",
-				Field{Key: "count", Value: len(activeTxs)})
-		}
-	}
-
-	// Clear WAL after successful recovery
-	if err := s.wal.Truncate(); err != nil {
-		return fmt.Errorf("error truncating WAL after recovery: %w", err)
-	}
-
-	return nil
-}
-
-// applyWALOperation applies a single WAL operation during recovery
-func (s *SKV) applyWALOperation(entry WALEntry) error {
-	switch entry.OpType {
-	case WALOpPut:
-		// Use putInternal - ignore ErrKeyExists since the operation may have
-		// already been applied before the crash (idempotent recovery)
-		if err := s.putInternal(entry.Key, entry.Data); err != nil && err != ErrKeyExists {
-			return fmt.Errorf("error replaying put from WAL: %w", err)
-		}
-	case WALOpDelete:
-		if err := s.deleteInternal(entry.Key); err != nil && err != ErrKeyNotFound {
-			return fmt.Errorf("error replaying delete from WAL: %w", err)
-		}
-	}
 	return nil
 }
 
@@ -736,273 +604,6 @@ func (s *SKV) CloseWithCompact() error {
 	}
 
 	return closeErr
-}
-
-// writeRecordAtPosition writes a complete record (type, key, data) at the current file position
-// Returns the position where the record was written
-// Uses streaming CRC calculation to avoid loading large records into memory
-func (s *SKV) writeRecordAtPosition(key []byte, data []byte, skipEncryption bool) (int64, uint64, error) {
-	// Encrypt key and data BEFORE compression (if encryption is enabled and not skipped)
-	var encryptedKey, encryptedData []byte
-	var err error
-
-	if skipEncryption {
-		// Skip encryption - use data as-is (for backup/restore)
-		encryptedKey = key
-		encryptedData = data
-	} else {
-		// Normal path: encrypt if configured
-		encryptedKey, err = s.encryptor.encrypt(key)
-		if err != nil {
-			return 0, 0, fmt.Errorf("key encryption error: %w", err)
-		}
-
-		encryptedData, err = s.encryptor.encrypt(data)
-		if err != nil {
-			return 0, 0, fmt.Errorf("data encryption error: %w", err)
-		}
-	}
-
-	// Check encrypted key size doesn't exceed 255 bytes
-	if len(encryptedKey) > 255 {
-		return 0, 0, fmt.Errorf("encrypted key too long (max 255 bytes, got %d)", len(encryptedKey))
-	}
-
-	// Try to compress encrypted data if compression is enabled
-	originalSize := uint64(len(encryptedData))
-	compressedData, actualCompressionType, err := compress(encryptedData, s.compressionType)
-	if err != nil {
-		return 0, 0, fmt.Errorf("compression error: %w", err)
-	}
-
-	// Use compressed data if compression was applied
-	dataToWrite := encryptedData
-	if actualCompressionType != CompressionNone {
-		dataToWrite = compressedData
-	}
-
-	// Determine the type based on BOTH compressed data size AND original size
-	// We need to use the larger of the two to ensure both fit in the size fields
-	dataSize := uint64(len(dataToWrite))
-	maxSize := dataSize
-	if actualCompressionType != CompressionNone && originalSize > maxSize {
-		maxSize = originalSize
-	}
-
-	var recordType byte
-	switch {
-	case maxSize <= 0xFF: // 255 bytes
-		recordType = Type1Byte
-	case maxSize <= 0xFFFF: // 64KB
-		recordType = Type2Bytes
-	case maxSize <= 0xFFFFFFFF: // 4GB
-		recordType = Type4Bytes
-	default:
-		recordType = Type8Bytes
-	}
-
-	// Set compression flag in record type
-	recordType = setCompressionType(recordType, actualCompressionType)
-
-	// Save position before writing
-	recordPos, err := s.file.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return 0, 0, fmt.Errorf("error getting current position: %w", err)
-	}
-
-	// Initialize streaming CRC calculation based on record type
-	var hasher16 *crc16Hash
-	var hasher32 hash.Hash32
-	baseType := getBaseType(recordType)
-	if baseType == Type1Byte {
-		hasher16 = newCRC16Hash()
-	} else {
-		hasher32 = crc32.NewIEEE()
-	}
-
-	// Helper function to write and update CRC
-	writeAndHash := func(buf []byte) error {
-		if _, err := s.file.Write(buf); err != nil {
-			return err
-		}
-		if hasher16 != nil {
-			hasher16.Write(buf)
-		} else {
-			hasher32.Write(buf)
-		}
-		return nil
-	}
-
-	// Write the type
-	typeBuf := []byte{recordType}
-	if err := writeAndHash(typeBuf); err != nil {
-		return 0, 0, fmt.Errorf("error writing type: %w", err)
-	}
-
-	// Write the encrypted key size
-	keySize := byte(len(encryptedKey))
-	keySizeBuf := []byte{keySize}
-	if err := writeAndHash(keySizeBuf); err != nil {
-		return 0, 0, fmt.Errorf("error writing key size: %w", err)
-	}
-
-	// Write the encrypted key
-	if err := writeAndHash(encryptedKey); err != nil {
-		return 0, 0, fmt.Errorf("error writing key: %w", err)
-	}
-
-	// If compressed, write original size first
-	if actualCompressionType != CompressionNone {
-		var originalSizeBuf []byte
-		switch baseType {
-		case Type1Byte:
-			originalSizeBuf = []byte{byte(originalSize)}
-		case Type2Bytes:
-			originalSizeBuf = make([]byte, 2)
-			binary.LittleEndian.PutUint16(originalSizeBuf, uint16(originalSize))
-		case Type4Bytes:
-			originalSizeBuf = make([]byte, 4)
-			binary.LittleEndian.PutUint32(originalSizeBuf, uint32(originalSize))
-		case Type8Bytes:
-			originalSizeBuf = make([]byte, 8)
-			binary.LittleEndian.PutUint64(originalSizeBuf, originalSize)
-		}
-		if err := writeAndHash(originalSizeBuf); err != nil {
-			return 0, 0, fmt.Errorf("error writing original size: %w", err)
-		}
-	}
-
-	// Write the compressed data size according to the type
-	var dataSizeBuf []byte
-	switch baseType {
-	case Type1Byte:
-		dataSizeBuf = []byte{byte(dataSize)}
-	case Type2Bytes:
-		dataSizeBuf = make([]byte, 2)
-		binary.LittleEndian.PutUint16(dataSizeBuf, uint16(dataSize))
-	case Type4Bytes:
-		dataSizeBuf = make([]byte, 4)
-		binary.LittleEndian.PutUint32(dataSizeBuf, uint32(dataSize))
-	case Type8Bytes:
-		dataSizeBuf = make([]byte, 8)
-		binary.LittleEndian.PutUint64(dataSizeBuf, dataSize)
-	}
-	if err := writeAndHash(dataSizeBuf); err != nil {
-		return 0, 0, fmt.Errorf("error writing data size: %w", err)
-	}
-
-	// Write the data in chunks to avoid memory pressure for large values
-	const bufferSize = 64 * 1024 // 64KB buffer
-	for offset := 0; offset < len(dataToWrite); offset += bufferSize {
-		end := offset + bufferSize
-		if end > len(dataToWrite) {
-			end = len(dataToWrite)
-		}
-		if err := writeAndHash(dataToWrite[offset:end]); err != nil {
-			return 0, 0, fmt.Errorf("error writing data chunk: %w", err)
-		}
-	}
-
-	// Calculate and write CRC
-	if baseType == Type1Byte {
-		// CRC-16
-		crc := hasher16.Sum16()
-		crcBuf := make([]byte, 2)
-		binary.LittleEndian.PutUint16(crcBuf, crc)
-		if _, err := s.file.Write(crcBuf); err != nil {
-			return 0, 0, fmt.Errorf("error writing CRC: %w", err)
-		}
-	} else {
-		// CRC-32
-		crc := hasher32.Sum32()
-		crcBuf := make([]byte, 4)
-		binary.LittleEndian.PutUint32(crcBuf, crc)
-		if _, err := s.file.Write(crcBuf); err != nil {
-			return 0, 0, fmt.Errorf("error writing CRC: %w", err)
-		}
-	}
-
-	// Sync to disk
-	if err := s.file.Sync(); err != nil {
-		return 0, 0, fmt.Errorf("error syncing to disk: %w", err)
-	}
-
-	// Calculate actual record size written (using encrypted key size)
-	actualRecordSize := calculateRecordSize(byte(len(encryptedKey)), dataSize, recordType)
-
-	return recordPos, actualRecordSize, nil
-}
-
-// writeRecord writes a complete record (type, key, data)
-// Returns the position where the record was written
-// Tries to reuse free space if available, otherwise appends to end of file
-func (s *SKV) writeRecord(key []byte, data []byte) (int64, error) {
-	// Calculate estimated size for finding free space
-	// This may be larger than actual if compression reduces size
-	estimatedRecordType := getRecordType(uint64(len(data)))
-	estimatedSize := calculateRecordSize(byte(len(key)), uint64(len(data)), estimatedRecordType)
-
-	// Try to find suitable free space (using estimated size)
-	freeIdx := s.findBestFreeSpace(estimatedSize)
-
-	if freeIdx >= 0 {
-		// Reuse free space
-		freeSlot := s.freeSpace[freeIdx]
-		recordPos := freeSlot.position
-
-		// Seek to the free space position
-		if _, err := s.file.Seek(recordPos, io.SeekStart); err != nil {
-			return 0, fmt.Errorf("error seeking to free space: %w", err)
-		}
-
-		// Write the record and get actual size written
-		_, actualSize, err := s.writeRecordAtPosition(key, data, false)
-		if err != nil {
-			return 0, err
-		}
-
-		// Calculate leftover space using actual size written
-		leftover := freeSlot.size - actualSize
-		if leftover > 0 {
-			padding := make([]byte, leftover)
-			for i := range padding {
-				padding[i] = PaddingByte
-			}
-			if _, err := s.file.Write(padding); err != nil {
-				return 0, fmt.Errorf("error writing padding: %w", err)
-			}
-			if err := s.file.Sync(); err != nil {
-				return 0, fmt.Errorf("error syncing padding: %w", err)
-			}
-		}
-
-		// Remove this free space from the list
-		s.freeSpace = append(s.freeSpace[:freeIdx], s.freeSpace[freeIdx+1:]...)
-
-		return recordPos, nil
-	}
-
-	// No suitable free space, append to end of file
-	if _, err := s.file.Seek(0, io.SeekEnd); err != nil {
-		return 0, fmt.Errorf("error seeking to end of file: %w", err)
-	}
-
-	// Check if we're at the beginning (just after header or empty file)
-	currentPos, err := s.file.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return 0, fmt.Errorf("error getting current position: %w", err)
-	}
-
-	// If file only contains header, we're ready to write first record
-	// If file is empty (shouldn't happen as Open writes header), write header first
-	if currentPos == 0 {
-		if err := s.writeHeader(); err != nil {
-			return 0, fmt.Errorf("error writing header: %w", err)
-		}
-	}
-
-	pos, _, err := s.writeRecordAtPosition(key, data, false)
-	return pos, err
 }
 
 // readRecord reads a complete record from the current file position
@@ -1301,13 +902,10 @@ func (s *SKV) PutCtx(ctx context.Context, key []byte, data []byte) error {
 		return ErrKeyExists
 	}
 
-	// Log to WAL first
-	if err := s.wal.LogPut(key, data); err != nil {
-		return fmt.Errorf("error logging to WAL: %w", err)
+	op, err := s.newPutOp(key, data)
+	if err == nil {
+		err = s.commit([]putOp{op}, nil)
 	}
-
-	// Write the record
-	recordPos, err := s.writeRecord(key, data)
 	if err != nil {
 		s.logger.Error("Put failed",
 			Field{Key: "key", Value: string(key)},
@@ -1318,27 +916,11 @@ func (s *SKV) PutCtx(ctx context.Context, key []byte, data []byte) error {
 		return err
 	}
 
-	// Update cache with record start position
-	s.cache[string(key)] = recordPos
-
-	// Update indexes
-	s.updateIndexes(key, data)
-
-	// Commit to WAL (operation successful)
-	if err := s.wal.LogCommit(); err != nil {
-		return fmt.Errorf("error committing to WAL: %w", err)
-	}
-
-	// Truncate WAL after successful commit
-	if err := s.wal.Truncate(); err != nil {
-		return fmt.Errorf("error truncating WAL: %w", err)
-	}
-
 	s.logger.Debug("Put successful",
 		Field{Key: "key", Value: string(key)},
 		Field{Key: "data_size", Value: len(data)},
 		Field{Key: "compression", Value: s.compressionType.String()},
-		Field{Key: "position", Value: recordPos},
+		Field{Key: "position", Value: s.cache[string(key)]},
 		Field{Key: "duration_ms", Value: time.Since(startTime).Milliseconds()},
 	)
 
@@ -1349,40 +931,6 @@ func (s *SKV) PutCtx(ctx context.Context, key []byte, data []byte) error {
 // Returns ErrKeyExists if the key already exists
 func (s *SKV) Put(key []byte, data []byte) error {
 	return s.PutCtx(context.Background(), key, data)
-}
-
-// putInternal writes or overwrites a key without acquiring the lock
-// Used internally when the lock is already held (e.g., in Restore)
-func (s *SKV) putInternal(key []byte, data []byte) error {
-	if len(key) == 0 {
-		return fmt.Errorf("key cannot be empty")
-	}
-	if len(key) > 255 {
-		return fmt.Errorf("key too long (max 255 bytes)")
-	}
-
-	keyStr := string(key)
-
-	// If key exists, delete it first
-	if _, exists := s.cache[keyStr]; exists {
-		if err := s.deleteInternal(key); err != nil {
-			return err
-		}
-	}
-
-	// Write the record
-	recordPos, err := s.writeRecord(key, data)
-	if err != nil {
-		return err
-	}
-
-	// Update cache with record start position
-	s.cache[keyStr] = recordPos
-
-	// Update indexes
-	s.updateIndexes(key, data)
-
-	return nil
 }
 
 // UpdateCtx modifies the value of an existing key with context support
@@ -1413,25 +961,12 @@ func (s *SKV) UpdateCtx(ctx context.Context, key []byte, data []byte) error {
 		return ErrKeyNotFound
 	}
 
-	// Log to WAL first
-	if err := s.wal.LogPut(key, data); err != nil {
-		return fmt.Errorf("error logging to WAL: %w", err)
+	op, err := s.newPutOp(key, data)
+	if err == nil {
+		err = s.commit([]putOp{op}, nil)
 	}
-
-	// Key exists, delete it first (internal version without lock)
-	if err := s.deleteInternal(key); err != nil {
-		s.logger.Error("Update failed during delete",
-			Field{Key: "key", Value: string(key)},
-			Field{Key: "error", Value: err.Error()},
-			Field{Key: "duration_ms", Value: time.Since(startTime).Milliseconds()},
-		)
-		return err
-	}
-
-	// Write the record
-	recordPos, err := s.writeRecord(key, data)
 	if err != nil {
-		s.logger.Error("Update failed during write",
+		s.logger.Error("Update failed",
 			Field{Key: "key", Value: string(key)},
 			Field{Key: "data_size", Value: len(data)},
 			Field{Key: "error", Value: err.Error()},
@@ -1440,26 +975,10 @@ func (s *SKV) UpdateCtx(ctx context.Context, key []byte, data []byte) error {
 		return err
 	}
 
-	// Update cache with record start position
-	s.cache[string(key)] = recordPos
-
-	// Update indexes
-	s.updateIndexes(key, data)
-
-	// Commit to WAL (operation successful)
-	if err := s.wal.LogCommit(); err != nil {
-		return fmt.Errorf("error committing to WAL: %w", err)
-	}
-
-	// Truncate WAL after successful commit
-	if err := s.wal.Truncate(); err != nil {
-		return fmt.Errorf("error truncating WAL: %w", err)
-	}
-
 	s.logger.Debug("Update successful",
 		Field{Key: "key", Value: string(key)},
 		Field{Key: "data_size", Value: len(data)},
-		Field{Key: "position", Value: recordPos},
+		Field{Key: "position", Value: s.cache[string(key)]},
 		Field{Key: "duration_ms", Value: time.Since(startTime).Milliseconds()},
 	)
 
@@ -1473,80 +992,43 @@ func (s *SKV) Update(key []byte, data []byte) error {
 }
 
 // rebuildCache scans the entire file and builds the cache
+//
+// Deleted records are only free space: they say nothing about other records of
+// the same key, which can be before or after them because space is reused.
 func (s *SKV) rebuildCache() error {
-	// Clear existing cache and free space list
 	s.cache = make(map[string]int64)
+	s.stale = make(map[string][]int64)
 	s.freeSpace = make([]FreeSpace, 0)
 
-	// Move to the beginning of the file
-	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("error seeking to start of file: %w", err)
-	}
-
-	// Skip the header (all SKV files must have a header)
-	if _, err := s.file.Seek(HeaderSize, io.SeekStart); err != nil {
-		return fmt.Errorf("error seeking past header: %w", err)
-	}
-
-	// Read all records
-	for {
-		// Save current position
-		currentPos, err := s.file.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return fmt.Errorf("error getting current position: %w", err)
-		}
-
-		// Check for padding bytes
-		paddingSize, err := s.skipPaddingBytes()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return err
-		}
-
-		// If we found padding, update current position
-		if paddingSize > 0 {
-			currentPos, err = s.file.Seek(0, io.SeekCurrent)
-			if err != nil {
-				return fmt.Errorf("error getting current position after padding: %w", err)
-			}
-		}
-
-		// Read only record metadata (type and key), skip data for efficiency
-		recordType, key, _, recordSize, err := s.readRecord(false, false)
-		if err != nil {
-			if err == io.EOF {
-				break // End of file
-			}
-			return fmt.Errorf("error reading record metadata: %w", err)
-		}
-
-		// Update cache (last occurrence wins)
-		keyStr := string(key)
+	var deleted []oldRecord
+	err := s.scan(func(position int64, recordType byte, key []byte, size uint64) error {
 		if isDeleted(recordType) {
-			// Remove from cache if deleted
-			delete(s.cache, keyStr)
-
-			// Check for padding bytes after this deleted record
-			postPaddingSize, err := s.skipPaddingBytes()
-			if err != nil && err != io.EOF {
-				return err
-			}
-
-			// Total free size includes record + padding
-			totalFreeSize := recordSize + uint64(postPaddingSize)
-
-			// Coalesce with adjacent free spaces
-			s.coalesceFreeSpaces(currentPos, totalFreeSize)
-		} else {
-			// Add or update in cache (currentPos is already after padding)
-			s.cache[keyStr] = currentPos
+			deleted = append(deleted, oldRecord{position, size, recordType})
+			return nil
 		}
+		// Files written by v0.8.0 and earlier can have several active records for
+		// a key. The last one is used and the others are erased with it.
+		keyStr := string(key)
+		if previous, exists := s.cache[keyStr]; exists {
+			s.stale[keyStr] = append(s.stale[keyStr], previous)
+		}
+		s.cache[keyStr] = position
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-
+	if len(s.stale) > 0 {
+		s.logger.Warn("Some keys have more than one active record; see AuditFile",
+			Field{Key: "keys", Value: len(s.stale)})
+	}
+	for _, record := range deleted {
+		s.release(record)
+	}
 	return nil
-} // ErrKeyNotFound is returned when the key is not found
+}
+
+// ErrKeyNotFound is returned when the key is not found
 var ErrKeyNotFound = errors.New("key not found")
 
 // ErrKeyExists is returned when trying to insert a key that already exists
@@ -1640,29 +1122,21 @@ func (s *SKV) DeleteCtx(ctx context.Context, key []byte) error {
 		return err
 	}
 
-	// Log to WAL first
-	if err := s.wal.LogDelete(key); err != nil {
-		return fmt.Errorf("error logging to WAL: %w", err)
+	if len(key) == 0 {
+		return fmt.Errorf("key cannot be empty")
 	}
 
-	// Perform the delete
-	if err := s.deleteInternal(key); err != nil {
+	err := ErrKeyNotFound
+	if _, exists := s.cache[string(key)]; exists {
+		err = s.commit(nil, []string{string(key)})
+	}
+	if err != nil {
 		s.logger.Error("Delete failed",
 			Field{Key: "key", Value: string(key)},
 			Field{Key: "error", Value: err.Error()},
 			Field{Key: "duration_ms", Value: time.Since(startTime).Milliseconds()},
 		)
 		return err
-	}
-
-	// Commit to WAL (operation successful)
-	if err := s.wal.LogCommit(); err != nil {
-		return fmt.Errorf("error committing to WAL: %w", err)
-	}
-
-	// Truncate WAL after successful commit
-	if err := s.wal.Truncate(); err != nil {
-		return fmt.Errorf("error truncating WAL: %w", err)
 	}
 
 	s.logger.Debug("Delete successful",
@@ -1676,75 +1150,6 @@ func (s *SKV) DeleteCtx(ctx context.Context, key []byte) error {
 // Delete deletes a key by setting the deleted bit in its record
 func (s *SKV) Delete(key []byte) error {
 	return s.DeleteCtx(context.Background(), key)
-}
-
-// deleteInternal is the internal implementation of Delete without locking
-// Used by Update to avoid deadlock
-func (s *SKV) deleteInternal(key []byte) error {
-	if len(key) == 0 {
-		return fmt.Errorf("key cannot be empty")
-	}
-
-	// Check if key exists in cache and get its position
-	keyStr := string(key)
-	position, found := s.cache[keyStr]
-	if !found {
-		return ErrKeyNotFound
-	}
-
-	// Move to the record position (start of record)
-	if _, err := s.file.Seek(position, io.SeekStart); err != nil {
-		return fmt.Errorf("error seeking to record position: %w", err)
-	}
-
-	// Read the record to get its size (CRC verification will fail after we modify type byte, but that's ok)
-	recordType, _, _, recordSize, err := s.readRecord(false, false)
-	if err != nil {
-		return fmt.Errorf("error reading record: %w", err)
-	}
-
-	// Set the deleted bit
-	deletedType := recordType | DeletedFlag
-
-	// Go back to overwrite just the type byte
-	if _, err := s.file.Seek(position, io.SeekStart); err != nil {
-		return fmt.Errorf("error seeking to type position: %w", err)
-	}
-
-	// Write the type with the deleted bit
-	if _, err := s.file.Write([]byte{deletedType}); err != nil {
-		return fmt.Errorf("error marking record as deleted: %w", err)
-	}
-
-	// Sync to disk
-	if err := s.file.Sync(); err != nil {
-		return fmt.Errorf("error syncing to disk: %w", err)
-	}
-
-	// Remove from cache
-	delete(s.cache, keyStr)
-
-	// Remove from indexes
-	s.removeFromIndexes(keyStr)
-
-	// Check for padding after this record
-	afterRecordPos := position + int64(recordSize)
-	if _, err := s.file.Seek(afterRecordPos, io.SeekStart); err != nil {
-		return fmt.Errorf("error seeking after record: %w", err)
-	}
-
-	paddingSize, err := s.skipPaddingBytes()
-	if err != nil && err != io.EOF {
-		return fmt.Errorf("error checking padding: %w", err)
-	}
-
-	// Total free size includes record + any trailing padding
-	totalFreeSize := recordSize + uint64(paddingSize)
-
-	// Coalesce with adjacent free spaces (previous and next deleted records)
-	s.coalesceFreeSpaces(position, totalFreeSize)
-
-	return nil
 }
 
 // Stats contains statistics about the database
@@ -1904,6 +1309,9 @@ func (s *SKV) Compact() error {
 // This ensures that if there's any failure during compaction, the original
 // file remains intact and no data is lost.
 func (s *SKV) compactInternalCtx(ctx context.Context) error {
+	if err := s.checkUsable(); err != nil {
+		return err
+	}
 	startTime := time.Now()
 
 	// Get initial stats
@@ -1954,136 +1362,20 @@ func (s *SKV) compactInternalCtx(ctx context.Context) error {
 			return err
 		}
 
-		// Seek to record position in original file
-		if _, err := s.file.Seek(position, io.SeekStart); err != nil {
-			tmpFile.Close()
-			return fmt.Errorf("error seeking to position: %w", err)
-		}
-
-		// Read record from original file
-		_, key, data, _, err := s.readRecord(true, false)
+		// Copy the record as it is, keeping its encryption and compression
+		record, err := s.recordAt(position)
 		if err != nil {
 			tmpFile.Close()
-			return fmt.Errorf("error reading record: %w", err)
+			return err
 		}
-
-		// Get current position in temp file (this is the record position)
 		pos, err := tmpFile.Seek(0, io.SeekCurrent)
 		if err != nil {
 			tmpFile.Close()
 			return fmt.Errorf("error getting position in temp file: %w", err)
 		}
-
-		// Determine the type based on the data size
-		var recordType byte
-		dataSize := uint64(len(data))
-
-		switch {
-		case dataSize <= 0xFF: // 255 bytes
-			recordType = Type1Byte
-		case dataSize <= 0xFFFF: // 64KB
-			recordType = Type2Bytes
-		case dataSize <= 0xFFFFFFFF: // 4GB
-			recordType = Type4Bytes
-		default:
-			recordType = Type8Bytes
-		}
-
-		// Initialize streaming CRC calculation based on record type
-		var hasher16 *crc16Hash
-		var hasher32 hash.Hash32
-		if recordType == Type1Byte {
-			hasher16 = newCRC16Hash()
-		} else {
-			hasher32 = crc32.NewIEEE()
-		}
-
-		// Helper function to write and update CRC
-		writeAndHash := func(buf []byte) error {
-			if _, err := tmpFile.Write(buf); err != nil {
-				return err
-			}
-			if hasher16 != nil {
-				hasher16.Write(buf)
-			} else {
-				hasher32.Write(buf)
-			}
-			return nil
-		}
-
-		// Write the type
-		typeBuf := []byte{recordType}
-		if err := writeAndHash(typeBuf); err != nil {
+		if _, err := io.Copy(tmpFile, io.NewSectionReader(s.file, position, int64(record.size))); err != nil {
 			tmpFile.Close()
-			return fmt.Errorf("error writing type: %w", err)
-		}
-
-		// Write the key size
-		keySize := byte(len(key))
-		keySizeBuf := []byte{keySize}
-		if err := writeAndHash(keySizeBuf); err != nil {
-			tmpFile.Close()
-			return fmt.Errorf("error writing key size: %w", err)
-		}
-
-		// Write the key
-		if err := writeAndHash(key); err != nil {
-			tmpFile.Close()
-			return fmt.Errorf("error writing key: %w", err)
-		}
-
-		// Write the data size according to the type
-		var dataSizeBuf []byte
-		switch recordType {
-		case Type1Byte:
-			dataSizeBuf = []byte{byte(dataSize)}
-		case Type2Bytes:
-			dataSizeBuf = make([]byte, 2)
-			binary.LittleEndian.PutUint16(dataSizeBuf, uint16(dataSize))
-		case Type4Bytes:
-			dataSizeBuf = make([]byte, 4)
-			binary.LittleEndian.PutUint32(dataSizeBuf, uint32(dataSize))
-		case Type8Bytes:
-			dataSizeBuf = make([]byte, 8)
-			binary.LittleEndian.PutUint64(dataSizeBuf, dataSize)
-		}
-		if err := writeAndHash(dataSizeBuf); err != nil {
-			tmpFile.Close()
-			return fmt.Errorf("error writing data size: %w", err)
-		}
-
-		// Write the data in chunks to avoid memory pressure for large values
-		const bufferSize = 64 * 1024 // 64KB buffer
-		for offset := 0; offset < len(data); offset += bufferSize {
-			end := offset + bufferSize
-			if end > len(data) {
-				end = len(data)
-			}
-			if err := writeAndHash(data[offset:end]); err != nil {
-				tmpFile.Close()
-				return fmt.Errorf("error writing data chunk: %w", err)
-			}
-		}
-
-		// Calculate and write CRC
-		if recordType == Type1Byte {
-			// CRC-16
-			crc := hasher16.Sum16()
-			crcBuf := make([]byte, 2)
-			binary.LittleEndian.PutUint16(crcBuf, crc)
-			if _, err := tmpFile.Write(crcBuf); err != nil {
-				tmpFile.Close()
-				return fmt.Errorf("error writing CRC: %w", err)
-			}
-		} else {
-			// CRC-32
-			crc := hasher32.Sum32()
-			crcBuf := make([]byte, 4)
-			binary.LittleEndian.PutUint32(crcBuf, crc)
-			if _, err := tmpFile.Write(crcBuf); err != nil {
-				tmpFile.Close()
-				return fmt.Errorf("error writing CRC: %w", err)
-			}
+			return fmt.Errorf("error copying record: %w", err)
 		}
 
 		newCache[keyStr] = pos
@@ -2124,6 +1416,7 @@ func (s *SKV) compactInternalCtx(ctx context.Context) error {
 
 	// Update cache with new positions
 	s.cache = newCache
+	s.stale = make(map[string][]int64)
 
 	// Clear free space list (compaction eliminates all deleted records)
 	s.freeSpace = make([]FreeSpace, 0)
@@ -2201,6 +1494,9 @@ func (s *SKV) DeleteString(key string) error {
 
 // KeysString returns a list of all active keys as strings
 func (s *SKV) KeysString() ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	keys := make([]string, 0, len(s.cache))
 	for keyStr := range s.cache {
 		keys = append(keys, keyStr)
@@ -2245,6 +1541,10 @@ func (s *SKV) Clear() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if err := s.checkUsable(); err != nil {
+		return err
+	}
+
 	// Truncate the file to 0 bytes
 	if err := s.file.Truncate(0); err != nil {
 		return fmt.Errorf("error truncating file: %w", err)
@@ -2262,7 +1562,13 @@ func (s *SKV) Clear() error {
 
 	// Clear the cache and free space list
 	s.cache = make(map[string]int64)
+	s.stale = make(map[string][]int64)
 	s.freeSpace = make([]FreeSpace, 0)
+	for _, idx := range s.indexes {
+		idx.mu.Lock()
+		idx.index = make(map[string][]string)
+		idx.mu.Unlock()
+	}
 
 	return nil
 }
@@ -2328,7 +1634,7 @@ func (s *SKV) ForEachString(fn func(key string, value string) error) error {
 }
 
 // PutBatch stores multiple key-value pairs in a single operation
-// If any key already exists, the entire operation fails and returns ErrKeyExists
+// The operation is atomic: if any key already exists or there is an error, nothing is stored
 func (s *SKV) PutBatch(items map[string][]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2340,26 +1646,22 @@ func (s *SKV) PutBatch(items map[string][]byte) error {
 		}
 	}
 
-	// Write all records
+	ops := make([]putOp, 0, len(items))
 	for key, data := range items {
-		keyBytes := []byte(key)
-
-		if len(keyBytes) == 0 {
+		if len(key) == 0 {
 			return fmt.Errorf("key cannot be empty")
 		}
-		if len(keyBytes) > 255 {
+		if len(key) > 255 {
 			return fmt.Errorf("key %q too long (max 255 bytes)", key)
 		}
-
-		recordPos, err := s.writeRecord(keyBytes, data)
+		op, err := s.newPutOp([]byte(key), data)
 		if err != nil {
 			return fmt.Errorf("error writing key %q: %w", key, err)
 		}
-
-		s.cache[key] = recordPos
+		ops = append(ops, op)
 	}
 
-	return nil
+	return s.commit(ops, nil)
 }
 
 // PutBatchString stores multiple key-value pairs using strings
@@ -2407,6 +1709,7 @@ func (s *SKV) GetBatch(keys [][]byte) (map[string][]byte, error) {
 // BackupRecord represents a single key-value pair in the backup
 type BackupRecord struct {
 	Key      string `json:"key"`
+	KeyB64   string `json:"key_b64,omitempty"`   // Used instead of Key when the key is not valid UTF-8
 	Value    string `json:"value,omitempty"`     // Used when data is valid UTF-8 string
 	ValueB64 string `json:"value_b64,omitempty"` // Used when data is binary (base64 encoded)
 	IsBinary bool   `json:"is_binary"`           // True if ValueB64 is used
@@ -2416,8 +1719,8 @@ type BackupRecord struct {
 // IMPORTANT: Keys and values are stored as-is (encrypted if encryption is enabled)
 // The backup preserves the encryption state - encrypted data stays encrypted
 func (s *SKV) Backup(filename string) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock() // Reading moves the file position, so it must be exclusive
+	defer s.mu.Unlock()
 
 	records := make([]BackupRecord, 0, len(s.cache))
 
@@ -2437,6 +1740,10 @@ func (s *SKV) Backup(filename string) error {
 
 		record := BackupRecord{
 			Key: string(keyBytes),
+		}
+		if !utf8.Valid(keyBytes) {
+			record.Key = ""
+			record.KeyB64 = base64.StdEncoding.EncodeToString(keyBytes)
 		}
 
 		// Decide how to encode the value
@@ -2474,6 +1781,7 @@ func (s *SKV) Backup(filename string) error {
 // IMPORTANT: Restores data as-is (encrypted data stays encrypted)
 // If the backup was created from an encrypted database, this database must use the same encryption
 // This will overwrite existing keys with the same name
+// The operation is atomic: if there is an error, nothing is restored
 // The database is not cleared before restore - existing keys not in the backup remain
 func (s *SKV) Restore(filename string) error {
 	s.mu.Lock()
@@ -2493,7 +1801,8 @@ func (s *SKV) Restore(filename string) error {
 		return fmt.Errorf("error decoding backup JSON: %w", err)
 	}
 
-	// Restore each record
+	// Prepare all records. If a key is repeated, the last one is used
+	ops := make(map[string]putOp, len(records))
 	for _, record := range records {
 		var data []byte
 
@@ -2511,29 +1820,30 @@ func (s *SKV) Restore(filename string) error {
 		// Write the record WITHOUT encryption (skipEncryption=true)
 		// This preserves the data as-is from the backup
 		key := []byte(record.Key)
-
-		// Seek to end of file
-		if _, err := s.file.Seek(0, io.SeekEnd); err != nil {
-			return fmt.Errorf("error seeking to end of file: %w", err)
+		if record.KeyB64 != "" {
+			key, err = base64.StdEncoding.DecodeString(record.KeyB64)
+			if err != nil {
+				return fmt.Errorf("error decoding base64 key: %w", err)
+			}
+		}
+		if len(key) == 0 {
+			return fmt.Errorf("key cannot be empty")
 		}
 
-		// Write record with skipEncryption=true to preserve data as-is
-		position, _, err := s.writeRecordAtPosition(key, data, true)
+		encoded, err := s.encodeRecord(key, data)
 		if err != nil {
 			return fmt.Errorf("error restoring key %q: %w", record.Key, err)
 		}
 
-		// Decrypt key for cache (cache is indexed by decrypted keys)
+		// The cache is indexed by decrypted keys
 		decryptedKey, err := s.encryptor.decrypt(key)
 		if err != nil {
 			return fmt.Errorf("error decrypting key for cache: %w", err)
 		}
-
-		// Update cache with decrypted key
-		s.cache[string(decryptedKey)] = position
+		ops[string(decryptedKey)] = putOp{key: string(decryptedKey), record: encoded, reload: true}
 	}
 
-	return nil
+	return s.commit(slices.Collect(maps.Values(ops)), nil)
 }
 
 // GetBatchString retrieves multiple keys using strings
@@ -2619,53 +1929,22 @@ func (s *SKV) PutStream(key []byte, reader io.Reader, size int64) error {
 		return ErrKeyExists
 	}
 
-	// Save checkpoint for potential rollback
-	checkpoint, err := s.file.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return fmt.Errorf("error getting file position: %w", err)
+	op, err := s.newStreamOp(key, reader, uint64(size))
+	if err == nil {
+		err = s.commit([]putOp{op}, nil)
 	}
-
-	// Write the record using streaming approach
-	recordPos, err := s.writeRecordStream(key, reader, uint64(size))
 	if err != nil {
-		// Rollback: truncate file to checkpoint position
-		if truncErr := s.file.Truncate(checkpoint); truncErr != nil {
-			s.logger.Error("Failed to rollback after PutStream error",
-				Field{Key: "key", Value: string(key)},
-				Field{Key: "original_error", Value: err.Error()},
-				Field{Key: "rollback_error", Value: truncErr.Error()},
-			)
-			return fmt.Errorf("write failed and rollback failed: %w (rollback: %v)", err, truncErr)
-		}
-		// Restore file position
-		s.file.Seek(checkpoint, io.SeekStart)
-
-		s.logger.Warn("PutStream failed, rolled back",
+		s.logger.Warn("PutStream failed",
 			Field{Key: "key", Value: string(key)},
 			Field{Key: "error", Value: err.Error()},
 		)
 		return err
 	}
 
-	// Sync to ensure durability before updating cache
-	if err := s.file.Sync(); err != nil {
-		// Rollback on sync failure
-		s.file.Truncate(checkpoint)
-		s.file.Seek(checkpoint, io.SeekStart)
-		s.logger.Error("PutStream sync failed, rolled back",
-			Field{Key: "key", Value: string(key)},
-			Field{Key: "error", Value: err.Error()},
-		)
-		return fmt.Errorf("error syncing file: %w", err)
-	}
-
-	// Update cache with record start position (commit point)
-	s.cache[string(key)] = recordPos
-
 	s.logger.Debug("PutStream successful",
 		Field{Key: "key", Value: string(key)},
 		Field{Key: "size", Value: size},
-		Field{Key: "position", Value: recordPos},
+		Field{Key: "position", Value: s.cache[string(key)]},
 	)
 
 	return nil
@@ -2696,64 +1975,22 @@ func (s *SKV) UpdateStream(key []byte, reader io.Reader, size int64) error {
 		return ErrKeyNotFound
 	}
 
-	// Save checkpoint BEFORE any modifications
-	checkpoint, err := s.file.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return fmt.Errorf("error getting file position: %w", err)
+	op, err := s.newStreamOp(key, reader, uint64(size))
+	if err == nil {
+		err = s.commit([]putOp{op}, nil)
 	}
-
-	// Write the new record using streaming approach
-	recordPos, err := s.writeRecordStream(key, reader, uint64(size))
 	if err != nil {
-		// Rollback: truncate file to checkpoint position
-		if truncErr := s.file.Truncate(checkpoint); truncErr != nil {
-			s.logger.Error("Failed to rollback after UpdateStream error",
-				Field{Key: "key", Value: string(key)},
-				Field{Key: "original_error", Value: err.Error()},
-				Field{Key: "rollback_error", Value: truncErr.Error()},
-			)
-			return fmt.Errorf("write failed and rollback failed: %w (rollback: %v)", err, truncErr)
-		}
-		// Restore file position
-		s.file.Seek(checkpoint, io.SeekStart)
-
-		s.logger.Warn("UpdateStream failed, rolled back",
+		s.logger.Warn("UpdateStream failed",
 			Field{Key: "key", Value: string(key)},
 			Field{Key: "error", Value: err.Error()},
 		)
 		return err
 	}
 
-	// Sync to ensure new record is durable before deleting old one
-	if err := s.file.Sync(); err != nil {
-		// Rollback on sync failure
-		s.file.Truncate(checkpoint)
-		s.file.Seek(checkpoint, io.SeekStart)
-		s.logger.Error("UpdateStream sync failed, rolled back",
-			Field{Key: "key", Value: string(key)},
-			Field{Key: "error", Value: err.Error()},
-		)
-		return fmt.Errorf("error syncing file: %w", err)
-	}
-
-	// New record is now durable. Delete old record (mark as tombstone).
-	// We do this after the write succeeds to ensure atomicity.
-	if err := s.deleteInternal(key); err != nil {
-		// This is a problem - new record is written but old record wasn't deleted
-		// Log the error but continue since the update is partially successful
-		s.logger.Error("UpdateStream: failed to delete old record, but new record was written",
-			Field{Key: "key", Value: string(key)},
-			Field{Key: "error", Value: err.Error()},
-		)
-	}
-
-	// Update cache with new record start position (commit point)
-	s.cache[string(key)] = recordPos
-
 	s.logger.Debug("UpdateStream successful",
 		Field{Key: "key", Value: string(key)},
 		Field{Key: "size", Value: size},
-		Field{Key: "position", Value: recordPos},
+		Field{Key: "position", Value: s.cache[string(key)]},
 	)
 
 	return nil
@@ -2762,191 +1999,6 @@ func (s *SKV) UpdateStream(key []byte, reader io.Reader, size int64) error {
 // UpdateStreamString is a convenience wrapper for UpdateStream using string keys
 func (s *SKV) UpdateStreamString(key string, reader io.Reader, size int64) error {
 	return s.UpdateStream([]byte(key), reader, size)
-}
-
-// writeRecordStream writes a complete record by reading data from an io.Reader
-// This is used internally by PutStream and UpdateStream
-// Returns the position where the record was written
-func (s *SKV) writeRecordStream(key []byte, reader io.Reader, dataSize uint64) (int64, error) {
-	// Determine the type based on the data size
-	recordType := getRecordType(dataSize)
-	neededSize := calculateRecordSize(byte(len(key)), dataSize, recordType)
-
-	// Try to find suitable free space
-	freeIdx := s.findBestFreeSpace(neededSize)
-
-	var recordPos int64
-	if freeIdx >= 0 {
-		// Reuse free space
-		freeSlot := s.freeSpace[freeIdx]
-		recordPos = freeSlot.position
-
-		// Seek to the free space position
-		if _, err := s.file.Seek(recordPos, io.SeekStart); err != nil {
-			return 0, fmt.Errorf("error seeking to free space: %w", err)
-		}
-
-		// Remove this free space from the list
-		defer func() {
-			s.freeSpace = append(s.freeSpace[:freeIdx], s.freeSpace[freeIdx+1:]...)
-		}()
-
-		// Calculate leftover space for later
-		leftover := freeSlot.size - neededSize
-		defer func() {
-			if leftover > 0 {
-				padding := make([]byte, leftover)
-				for i := range padding {
-					padding[i] = PaddingByte
-				}
-				s.file.Write(padding)
-				s.file.Sync()
-			}
-		}()
-	} else {
-		// No suitable free space, append to end of file
-		if _, err := s.file.Seek(0, io.SeekEnd); err != nil {
-			return 0, fmt.Errorf("error seeking to end of file: %w", err)
-		}
-
-		// Check if we're at the beginning
-		currentPos, err := s.file.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return 0, fmt.Errorf("error getting current position: %w", err)
-		}
-
-		if currentPos == 0 {
-			if err := s.writeHeader(); err != nil {
-				return 0, fmt.Errorf("error writing header: %w", err)
-			}
-		}
-
-		recordPos, err = s.file.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return 0, fmt.Errorf("error getting record position: %w", err)
-		}
-	}
-
-	// Initialize streaming CRC calculation based on record type
-	var hasher16 *crc16Hash
-	var hasher32 hash.Hash32
-	if recordType == Type1Byte {
-		hasher16 = newCRC16Hash()
-	} else {
-		hasher32 = crc32.NewIEEE()
-	}
-
-	// Helper function to write and update CRC
-	writeAndHash := func(data []byte) error {
-		if _, err := s.file.Write(data); err != nil {
-			return err
-		}
-		if hasher16 != nil {
-			hasher16.Write(data)
-		} else {
-			hasher32.Write(data)
-		}
-		return nil
-	}
-
-	// Write the type
-	typeBuf := []byte{recordType}
-	if err := writeAndHash(typeBuf); err != nil {
-		return 0, fmt.Errorf("error writing type: %w", err)
-	}
-
-	// Write the key size
-	keySize := byte(len(key))
-	keySizeBuf := []byte{keySize}
-	if err := writeAndHash(keySizeBuf); err != nil {
-		return 0, fmt.Errorf("error writing key size: %w", err)
-	}
-
-	// Write the key
-	if err := writeAndHash(key); err != nil {
-		return 0, fmt.Errorf("error writing key: %w", err)
-	}
-
-	// Write the data size according to the type
-	var dataSizeBuf []byte
-	switch recordType {
-	case Type1Byte:
-		dataSizeBuf = []byte{byte(dataSize)}
-	case Type2Bytes:
-		dataSizeBuf = make([]byte, 2)
-		binary.LittleEndian.PutUint16(dataSizeBuf, uint16(dataSize))
-	case Type4Bytes:
-		dataSizeBuf = make([]byte, 4)
-		binary.LittleEndian.PutUint32(dataSizeBuf, uint32(dataSize))
-	case Type8Bytes:
-		dataSizeBuf = make([]byte, 8)
-		binary.LittleEndian.PutUint64(dataSizeBuf, dataSize)
-	}
-	if err := writeAndHash(dataSizeBuf); err != nil {
-		return 0, fmt.Errorf("error writing data size: %w", err)
-	}
-
-	// Stream the data from reader in chunks
-	const bufferSize = 64 * 1024 // 64KB buffer
-	var totalRead int64
-	remaining := dataSize
-
-	for remaining > 0 {
-		chunkSize := bufferSize
-		if remaining < bufferSize {
-			chunkSize = int(remaining)
-		}
-
-		chunk := make([]byte, chunkSize)
-		n, err := io.ReadFull(reader, chunk)
-		if err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return 0, fmt.Errorf("reader provided less data than specified size: expected %d, got %d", dataSize, totalRead+int64(n))
-			}
-			return 0, fmt.Errorf("error reading data chunk: %w", err)
-		}
-
-		// Write chunk and update CRC
-		if err := writeAndHash(chunk[:n]); err != nil {
-			return 0, fmt.Errorf("error writing data chunk: %w", err)
-		}
-
-		totalRead += int64(n)
-		remaining -= uint64(n)
-	}
-
-	// Verify no extra data in reader (best effort check)
-	extraCheck := make([]byte, 1)
-	n, err := reader.Read(extraCheck)
-	if err == nil && n > 0 {
-		return 0, fmt.Errorf("reader provided more data than specified size: expected %d bytes", dataSize)
-	}
-
-	// Calculate and write CRC
-	if recordType == Type1Byte {
-		// CRC-16
-		crc := hasher16.Sum16()
-		crcBuf := make([]byte, 2)
-		binary.LittleEndian.PutUint16(crcBuf, crc)
-		if _, err := s.file.Write(crcBuf); err != nil {
-			return 0, fmt.Errorf("error writing CRC: %w", err)
-		}
-	} else {
-		// CRC-32
-		crc := hasher32.Sum32()
-		crcBuf := make([]byte, 4)
-		binary.LittleEndian.PutUint32(crcBuf, crc)
-		if _, err := s.file.Write(crcBuf); err != nil {
-			return 0, fmt.Errorf("error writing CRC: %w", err)
-		}
-	}
-
-	// Sync to disk
-	if err := s.file.Sync(); err != nil {
-		return 0, fmt.Errorf("error syncing to disk: %w", err)
-	}
-
-	return recordPos, nil
 }
 
 // GetStream retrieves the value for a key and writes it to an io.Writer
@@ -2977,6 +2029,22 @@ func (s *SKV) GetStream(key []byte, writer io.Writer) (int64, error) {
 		return 0, fmt.Errorf("error reading type: %w", err)
 	}
 	recordType := typeBuf[0]
+
+	// Encrypted or compressed values have to be loaded to decode them
+	if !s.isPlain() || getCompressionType(recordType) != CompressionNone {
+		if _, err := s.file.Seek(position, io.SeekStart); err != nil {
+			return 0, fmt.Errorf("error seeking to position: %w", err)
+		}
+		_, _, data, _, err := s.readRecord(true, false)
+		if err != nil {
+			return 0, err
+		}
+		n, err := writer.Write(data)
+		if err != nil {
+			return int64(n), fmt.Errorf("error writing to stream: %w", err)
+		}
+		return int64(n), nil
+	}
 
 	// Initialize streaming CRC calculation based on record type
 	baseType := getBaseType(recordType)

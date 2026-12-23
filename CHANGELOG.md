@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - Unreleased
+
+### Fixed
+- **Keys lost after reopening**: an updated record stored in reused space before its old copy was not found after reopening the file. Affected keys are visible again when opening the file with this version
+- **Failed `PutStream` / `UpdateStream`** could truncate the file and destroy other records
+- **Transactions**: `Update` left the old record active, a failed `Commit` was applied partially, and the WAL was replayed over newer data
+- **Crash recovery**: pending deletes were ignored, and an incomplete record prevented opening the file
+- **`Restore`** left the old records of overwritten keys active, so deleted keys could reappear
+- **`Backup`** corrupted keys that are not valid UTF-8 (now stored in `key_b64`). `Backup`, `RebuildIndex` and `KeysString` are now safe for concurrent use
+- Reusing free space with encryption or compression could panic or overwrite the next record
+- **`Compact`, `PutStream` and `UpdateStream`** wrote plain text to encrypted databases, which could not be opened again. `GetStream` now decodes encrypted and compressed values
+- The WAL contained keys and values in plain text
+- Transactions, `PutBatch`, `Restore`, streams and `Clear` now update the indexes
+- `PutBatch` and `Restore` are now atomic
+- Opening a plain file with AES returns an error instead of panicking
+- `OpenWithOptions` no longer modifies the given options
+
+### Added
+- `AuditFile` and `skv audit`: list the keys affected by these bugs, without modifying the file
+
+### Changed
+- Updates write the new record before erasing the old one, so the file temporarily needs room for both
+- `Compact` keeps the compression of the records
+- After a write error that cannot be rolled back, writes fail until the database is reopened
+
 ## [0.8.0] - 2026-01-14
 
 ### Added

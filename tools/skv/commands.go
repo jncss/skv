@@ -852,6 +852,43 @@ func handleCompact() {
 	fmt.Printf("Saved:       %d bytes (%.2f MB, %.1f%%)\n", saved, float64(saved)/1024/1024, savedPercent)
 }
 
+func handleAudit() {
+	if len(os.Args) < 3 {
+		fmt.Fprintf(os.Stderr, "Usage: skv audit <database>\n")
+		os.Exit(1)
+	}
+
+	opts := skv.DefaultOptions()
+	opts.Encryption = getEncryptionOption()
+	opts.EncryptionPassword = encryptionPassword
+	audit, err := skv.AuditFile(os.Args[2], opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error auditing database: %v\n", err)
+		os.Exit(1)
+	}
+
+	for _, key := range audit {
+		problem := "more than one active value"
+		if key.Hidden {
+			problem = "hidden by v0.8.0 and earlier"
+		}
+		fmt.Printf("%q: %s\n", key.Key, problem)
+		for _, version := range key.Versions {
+			mark := " "
+			if version.Current {
+				mark = "*"
+			}
+			value := version.Value
+			suffix := ""
+			if len(value) > 60 {
+				value, suffix = value[:60], "..."
+			}
+			fmt.Printf("  %s 0x%08x  %d bytes  %q%s\n", mark, version.Position, len(version.Value), value, suffix)
+		}
+	}
+	fmt.Printf("%d affected keys (* = value used by v0.8.1)\n", len(audit))
+}
+
 func handleRecover() {
 	if len(os.Args) < 4 {
 		fmt.Fprintf(os.Stderr, "Usage: skv recover <corrupted.skv> <recovered.skv>\n")

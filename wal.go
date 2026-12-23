@@ -23,6 +23,11 @@ const (
 	WALOpBeginTx    byte = 0x04 // Begin transaction
 	WALOpCommitTx   byte = 0x05 // Commit transaction
 	WALOpRollbackTx byte = 0x06 // Rollback transaction
+
+	// Since v0.8.1 the database only logs these two. The previous ones are still
+	// read to recover files left by older versions.
+	walOpRegions byte = 0x07 // Areas about to be written: file size + (position, size)...
+	walOpErase   byte = 0x08 // Operation committed, records to erase: position...
 )
 
 // WAL file format:
@@ -83,8 +88,8 @@ func OpenWAL(path string, logger Logger) (*WAL, error) {
 		return nil, fmt.Errorf("failed to stat WAL file: %w", err)
 	}
 
-	if info.Size() == 0 {
-		// New file - write header
+	if info.Size() < WALHeaderSize {
+		// New file (or a crash while creating it) - write header
 		if err := wal.writeHeader(); err != nil {
 			file.Close()
 			return nil, fmt.Errorf("failed to write WAL header: %w", err)
@@ -142,6 +147,60 @@ func (w *WAL) verifyHeader() error {
 
 	// Version check could be added here if needed
 	return nil
+}
+
+// logRegions logs the areas of the data file that are about to be written: the
+// given free spaces and anything after fileSize
+func (w *WAL) logRegions(fileSize int64, slots []FreeSpace) error {
+	if !w.enabled {
+		return nil
+	}
+	data := binary.LittleEndian.AppendUint64(nil, uint64(fileSize))
+	for _, slot := range slots {
+		data = binary.LittleEndian.AppendUint64(data, uint64(slot.position))
+		data = binary.LittleEndian.AppendUint64(data, slot.size)
+	}
+	return w.logEntry(&WALEntry{OpType: walOpRegions, Data: data})
+}
+
+// logErase logs that the new records are complete and the old ones can be erased
+func (w *WAL) logErase(old []oldRecord) error {
+	if !w.enabled {
+		return nil
+	}
+	var data []byte
+	for _, record := range old {
+		data = binary.LittleEndian.AppendUint64(data, uint64(record.position))
+	}
+	return w.logEntry(&WALEntry{OpType: walOpErase, Data: data})
+}
+
+// readPending returns all the valid entries and discards the rest of the file,
+// so that new entries can be appended
+func (w *WAL) readPending() ([]*WALEntry, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if _, err := w.file.Seek(WALHeaderSize, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to seek WAL: %w", err)
+	}
+	var entries []*WALEntry
+	valid := int64(WALHeaderSize)
+	for {
+		entry, err := w.readEntry()
+		if err != nil {
+			break // End of file or incomplete entry
+		}
+		entries = append(entries, entry)
+		valid += int64(1 + 2 + len(entry.Key) + 4 + len(entry.Data) + WALEntryCRC)
+	}
+	if err := w.file.Truncate(valid); err != nil {
+		return nil, fmt.Errorf("failed to truncate WAL: %w", err)
+	}
+	if _, err := w.file.Seek(valid, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to seek WAL: %w", err)
+	}
+	return entries, nil
 }
 
 // LogPut logs a Put operation to the WAL
@@ -403,6 +462,11 @@ func (w *WAL) readEntry() (*WALEntry, error) {
 	dataSize := binary.LittleEndian.Uint32(dataSizeBuf)
 
 	// Read data
+	if info, err := w.file.Stat(); err != nil {
+		return nil, err
+	} else if int64(dataSize) > info.Size() {
+		return nil, io.ErrUnexpectedEOF
+	}
 	data := make([]byte, dataSize)
 	if dataSize > 0 {
 		if _, err := io.ReadFull(w.file, data); err != nil {

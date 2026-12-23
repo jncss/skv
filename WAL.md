@@ -31,28 +31,27 @@ The Write-Ahead Log is a crash-recovery mechanism that ensures **ACID** properti
 
 ## How It Works
 
+> This section describes v0.8.1 and later. Earlier versions logged keys and values;
+> the logs they leave behind are still recovered when the database is opened.
+
 ### Operation Flow
 
-Every write operation (`Put`, `Update`, `Delete`) follows this sequence:
+The WAL contains positions of the data file, never keys or values:
 
 ```
-1. Log operation to WAL file (.skv.wal)
-   ├─> Write entry with operation details
-   └─> Sync to disk (fsync)
-
-2. Apply operation to main file (.skv)
-   ├─> Write/modify record
-   └─> Update cache and indexes
-
-3. Log commit marker
-   ├─> Write commit entry
-   └─> Sync to disk (fsync)
-
-4. Truncate WAL
-   ├─> Write new header
-   └─> Sync to disk (fsync)
-   └─> Clear WAL (operation fully committed)
+1. Log the areas of the .skv file that are about to be written, and sync
+2. Write the new records and sync (the old ones are still intact)
+3. If old records are replaced, log their positions and sync   <- committed
+4. Flag the old records as deleted and sync
+5. Truncate the WAL and sync
 ```
+
+Deleting a single record is one byte, atomic by itself, and is not logged.
+
+If a crash happens before the commit point, the areas written are wiped when the
+database is opened; after it, the old records are erased. Either way the operation
+is applied completely or not at all. Transactions, `PutBatch`, `Restore`, `PutStream`
+and `UpdateStream` follow the same steps.
 
 ### Crash Scenarios
 

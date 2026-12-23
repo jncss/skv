@@ -548,25 +548,22 @@ func TestVerify(t *testing.T) {
 	}
 
 	// Test 4: Update a key
-	// With free space coalescing, the old key1 is deleted and coalesces with the
-	// already-deleted key2 space. The new key1 is written to the coalesced space,
-	// overwriting the deleted records. So we end up with fewer records on disk.
+	// The new key1 does not fit in the space of key2, so it is written at the end.
+	// The old key1 is deleted only after that, for safety.
 	db.Update([]byte("key1"), []byte("value1_new"))
 
 	stats, err = db.Verify()
 	if err != nil {
 		t.Fatalf("Error verifying after update: %v", err)
 	}
-	// After coalescing and reuse: key1_new + key3 = 2 active records
-	// The deleted records (old key1 and key2) were overwritten by the new key1
-	if stats.TotalRecords != 2 {
-		t.Errorf("Expected 2 total records (after coalescing), got: %d", stats.TotalRecords)
+	if stats.TotalRecords != 4 {
+		t.Errorf("Expected 4 total records, got: %d", stats.TotalRecords)
 	}
 	if stats.ActiveRecords != 2 {
 		t.Errorf("Expected 2 active records, got: %d", stats.ActiveRecords)
 	}
-	if stats.DeletedRecords != 0 {
-		t.Errorf("Expected 0 deleted records (overwritten by reuse), got: %d", stats.DeletedRecords)
+	if stats.DeletedRecords != 2 {
+		t.Errorf("Expected 2 deleted records, got: %d", stats.DeletedRecords)
 	}
 }
 
@@ -729,25 +726,24 @@ func TestCompactWithUpdates(t *testing.T) {
 	defer db.Close()
 
 	// Add a key, update it with progressively larger values
-	// With truncation: each update deletes the old record at end and writes new at end
-	// So only the latest record remains
+	// None fits in the space of the previous ones, so they are all written at the end
 	db.Put([]byte("key1"), []byte("v1"))
 	db.Update([]byte("key1"), []byte("value2-much-longer"))
 	db.Update([]byte("key1"), []byte("value3-even-longer-than-before"))
 
-	// Before compact: with truncation, only 1 record remains (each update truncates the previous)
+	// Before compact
 	stats, err := db.Verify()
 	if err != nil {
 		t.Fatalf("Error verifying before compact: %v", err)
 	}
-	if stats.TotalRecords != 1 {
-		t.Errorf("Expected 1 total record before compact (old records truncated), got: %d", stats.TotalRecords)
+	if stats.TotalRecords != 3 {
+		t.Errorf("Expected 3 total records before compact, got: %d", stats.TotalRecords)
 	}
 	if stats.ActiveRecords != 1 {
 		t.Errorf("Expected 1 active record before compact, got: %d", stats.ActiveRecords)
 	}
-	if stats.DeletedRecords != 0 {
-		t.Errorf("Expected 0 deleted records before compact (truncated), got: %d", stats.DeletedRecords)
+	if stats.DeletedRecords != 2 {
+		t.Errorf("Expected 2 deleted records before compact, got: %d", stats.DeletedRecords)
 	}
 
 	// Compact

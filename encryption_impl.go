@@ -21,7 +21,13 @@ func encryptWithAES(data, key string) ([]byte, error) {
 }
 
 // decryptWithAES decrypts data using AES encryption (easyaes library) from Base64 encoding
-func decryptWithAES(data, key string) ([]byte, error) {
+func decryptWithAES(data, key string) (result []byte, err error) {
+	// easyaes panics if the data is too short, e.g. because it is not encrypted
+	defer func() {
+		if r := recover(); r != nil {
+			result, err = nil, fmt.Errorf("AES decryption failed: %v", r)
+		}
+	}()
 	decrypted, err := easyaes.DecryptStringB64(key, data)
 	if err != nil {
 		return nil, fmt.Errorf("AES decryption failed: %w", err)
