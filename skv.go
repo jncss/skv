@@ -26,7 +26,7 @@ const (
 	HeaderSize   = 6     // Total header size: 3 bytes magic + 3 bytes version
 	VersionMajor = 0     // Major version number
 	VersionMinor = 9     // Minor version number
-	VersionPatch = 1     // Patch version number
+	VersionPatch = 2     // Patch version number
 )
 
 // Record type based on the size of the data field
@@ -198,40 +198,55 @@ func calculateCRC32(data []byte) uint32 {
 	return crc32.ChecksumIEEE(data)
 }
 
+// Size of the blocks read by skipPadding. There is usually no padding between
+// records, so the first block is small; the next ones grow up to the maximum.
+const (
+	minPaddingBlock    = 512
+	maxPaddingBlock    = 256 * 1024
+	paddingBlockGrowth = 8
+)
+
 // skipPaddingBytes skips any padding bytes (0x80) at the current file position
-// Returns the number of padding bytes skipped
+// Returns the number of padding bytes skipped, and io.EOF at the end of the file
+// Must be called with s.mu locked
 func (s *SKV) skipPaddingBytes() (int64, error) {
-	var paddingCount int64
+	return skipPadding(s.file, s.paddingBuf[:])
+}
 
+// skipPadding implements skipPaddingBytes. buf is used to read the first block
+func skipPadding(file io.ReadSeeker, buf []byte) (int64, error) {
+	var total int64
 	for {
-		// Read one byte
-		buf := make([]byte, 1)
-		n, err := s.file.Read(buf)
-		if err != nil {
-			if err == io.EOF && paddingCount > 0 {
-				return paddingCount, io.EOF
+		n, err := file.Read(buf)
+		padding := countPadding(buf[:n])
+		total += int64(padding)
+		if padding < n {
+			// Go back to the first byte that is not padding
+			if _, err := file.Seek(int64(padding-n), io.SeekCurrent); err != nil {
+				return total, fmt.Errorf("error seeking back: %w", err)
 			}
-			if err == io.EOF {
-				return 0, io.EOF
-			}
-			return paddingCount, err
+			return total, nil
 		}
-		if n == 0 {
-			break
+		if err != nil || n == 0 {
+			return total, err
 		}
-
-		// If it's not a padding byte, seek back and return
-		if buf[0] != PaddingByte {
-			if _, err := s.file.Seek(-1, io.SeekCurrent); err != nil {
-				return paddingCount, fmt.Errorf("error seeking back: %w", err)
-			}
-			break
+		if n == len(buf) && n < maxPaddingBlock {
+			buf = make([]byte, min(n*paddingBlockGrowth, maxPaddingBlock))
 		}
-
-		paddingCount++
 	}
+}
 
-	return paddingCount, nil
+// countPadding returns the number of padding bytes at the beginning of buf
+func countPadding(buf []byte) int {
+	const paddingWord = uint64(PaddingByte) * 0x0101010101010101
+	i := 0
+	for len(buf)-i >= 8 && binary.LittleEndian.Uint64(buf[i:]) == paddingWord {
+		i += 8
+	}
+	for i < len(buf) && buf[i] == PaddingByte {
+		i++
+	}
+	return i
 }
 
 // findBestFreeSpace finds the best free space for a record of the given size
@@ -362,6 +377,8 @@ type SKV struct {
 	logger          Logger            // Logger for structured logging
 	txCounter       uint64            // Transaction counter for generating unique transaction IDs
 	mu              sync.RWMutex      // Mutex for thread-safe operations
+
+	paddingBuf [minPaddingBlock]byte // Used by skipPaddingBytes
 }
 
 // Options configures the behavior of an SKV database

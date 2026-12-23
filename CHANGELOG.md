@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-23
+
+### Fixed
+- `Open`, `Verify`, `AuditFile` and `Delete` were extremely slow in files with a lot of padding, which was read byte by byte: opening a file with 64 MB of padding took more than a minute, and now a fraction of a second. The file format does not change
+
 ## [0.9.1] - 2026-12-23
 
 ### Fixed
